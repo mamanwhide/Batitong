@@ -1,0 +1,31 @@
+# Version control
+.git
+.gitignore
+
+# Runtime bind-mount data — provided at runtime via volumes, never needed in the image
+/batitong-settings/
+/reports/
+/sessions/
+/workflows/
+/mcp/data/
+/data/
+
+# Dependencies rebuilt during image build
+**/node_modules/
+frontend/dist/
+
+# Python bytecode caches
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+
+# Secrets / env — injected at runtime via env_file, must not be baked into images
+.env
+.env.example
+.opencode.env
+
+# Editor / OS cruft
+.vscode/
+.claude/
+.DS_Store
+*.log
