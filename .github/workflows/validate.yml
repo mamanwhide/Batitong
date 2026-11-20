@@ -2,9 +2,13 @@ name: Validate
 
 # Lightweight, build-free validation for every push/PR: the full stack (Kali toolbox,
 # OpenCode binary, Playwright/Chromium) is far too heavy to rebuild in CI on every change.
-# This instead runs the project's own static invariant checks (PGRS novelty validator,
-# agent/skill resource mirroring), config syntax checks, and frontend lint/typecheck/test —
-# the same checks CONTRIBUTING.md asks contributors to run locally before opening a PR.
+# This instead runs the project's own static invariant checks (agent/skill resource
+# mirroring), config syntax checks, and frontend lint/typecheck/test — the same checks
+# CONTRIBUTING.md asks contributors to run locally before opening a PR.
+#
+# NOTE: Research/audit_novelty.py (the academic-paper novelty-claim validator) is
+# intentionally NOT part of this public repository and cannot run here — see
+# README.md's "Reproducing the Paper's Novelty Audit" note.
 
 on:
   push:
@@ -16,19 +20,14 @@ permissions:
   contents: read
 
 jobs:
-  pgrs-invariants:
-    name: PGRS novelty + resource validators
+  resource-invariants:
+    name: Agent/skill resource mirroring validator
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Research/audit_novelty.py (expects 7/7 VERIFIED)
-        run: python3 Research/audit_novelty.py
       - name: scripts/validate-iatt-resources.cjs
         run: node scripts/validate-iatt-resources.cjs
 
