@@ -2487,7 +2487,7 @@ Workflows:
 
 # VIII. Contributing
 
-Contributions are welcome across specialist agents (`conf/agents/`), skills (`conf/skills/`), toolbox definitions (`Dockerfile`, `setup*.sh`), and MCP workflows ([`WORKFLOW_GUIDE.md`](../mcp/WORKFLOW_GUIDE.md)). Run `python3 ../Research/audit_novelty.py`, `node scripts/validate-iatt-resources.cjs`, and `node --test scripts/*.test.cjs` before submitting changes.
+Contributions are welcome across specialist agents (`conf/agents/`), skills (`conf/skills/`), toolbox definitions (`Dockerfile`, `setup*.sh`), and MCP workflows ([`WORKFLOW_GUIDE.md`](../mcp/WORKFLOW_GUIDE.md)). Run `python3 Research/audit_novelty.py`, `node scripts/validate-iatt-resources.cjs`, and `node --test scripts/*.test.cjs` (all from the repo root) before submitting changes — see [CONTRIBUTING.md](../CONTRIBUTING.md) for the full guide.
 
 [Back to Summary](#summary)
 
