@@ -27,7 +27,7 @@ Reliability Scaffold (PGRS)** pattern, as published in the *Journal of Cyber Sec
 - **Zen Gateway Session-Rotation Forwarder** (`conf/zen-gateway-forwarder.js`) — fixes a
   confirmed upstream free-tier gateway defect where a reused `x-opencode-session` id causes
   false-positive `429 FreeUsageLimitError` responses on step ≥ 1 of every agentic loop, even
-  with real quota headroom.
+  with real quota headroom.https://ptmaxplus-my.sharepoint.com/:w:/g/personal/aurel_maxplus_co_id/IQCtYcAknT03SZCJ_F7iewuoAcCM1INoB0jp2CIX7fBq_wY?e=nq7Y2y
 - **Adaptive proxy chain** (`mcp/api/proxy_pool.py`, Settings → Proxy Chain) — Direct-First,
   TLS-verified HTTP CONNECT proxy escalation for genuine IP/account-level quota exhaustion,
   composed with the session-rotation forwarder via a shared egress ladder. Includes a

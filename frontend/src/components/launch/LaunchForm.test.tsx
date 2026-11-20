@@ -43,7 +43,7 @@ function renderUI(form = false) {
   const onLaunch = vi.fn();
   const view = render(
     <QueryClientProvider client={client}>
-      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+      <MemoryRouter>
         {form ? <LaunchForm onLaunch={onLaunch} pending={false} /> : <AssessmentResources />}
       </MemoryRouter>
     </QueryClientProvider>,
