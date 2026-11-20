@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/batitong-logo.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light" />
+    <script>
+      // No-FOUC theme boot — apply the saved Day/Night choice before first paint.
+      // Default is Day (light) to match the VulneraX corporate look.
+      (function () {
+        try {
+          var t = localStorage.getItem("batitong.theme") === "dark" ? "dark" : "light";
+          var el = document.documentElement;
+          el.setAttribute("data-theme", t);
+          el.classList.toggle("dark", t === "dark");
+          var m = document.querySelector('meta[name="color-scheme"]');
+          if (m) m.setAttribute("content", t);
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Montserrat:wght@500;600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <title>Batitong // Mission Control</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

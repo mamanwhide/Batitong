@@ -1,0 +1,244 @@
+name: batitong-stack
+
+networks:
+  batitong-web:
+    driver: bridge
+
+services:
+
+  batitong:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      network: host
+    container_name: batitong
+    user: "0:0"
+    # Shares host network namespace (e.g. headless browser CDP 127.0.0.1:9222
+    # and host ADB server 127.0.0.1:5037 are directly reachable without `ports:`).
+    network_mode: "host"
+
+    environment:
+      - DM_MODE=default
+      - NVD_API_KEY=${NVD_API_KEY:-}
+
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ~/.kube:/root/.kube:ro
+      - ~/.android:/root/.android:ro   # ADB trust keys from host (avoids re-authorization)
+      # APK/IPA artifacts uploaded via the web UI (web-api writes ./mcp/data/uploads).
+      # jadx/apktool/frida run HERE via the mobile_* MCP tools, so the toolbox must
+      # see the file. The agent is handed the /uploads/<id>/<file> path.
+      - ./mcp/data/uploads:/uploads:rw
+
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+
+    # ------------------------------------------------------------------
+    # Mobile offsec (ADB) — HOST owns the device, container is a CLIENT.
+    #
+    # Because this service shares the host network namespace
+    # (network_mode: host), `adb` inside the container reaches the HOST's
+    # adb server directly on 127.0.0.1:5037 and lists the same physical
+    # device the host sees. It therefore must NOT try to own the USB
+    # interface itself.
+    #
+    # Do NOT add `privileged: true` or a `/dev/bus/usb` device passthrough
+    # here: those make the container claim the USB device exclusively,
+    # which yanks it away from the host's adb server — the symptom being
+    # `adb devices` going blank on the host the moment the container runs.
+    # The read-only ~/.android mount above shares the host's trust keys so
+    # no re-authorization is needed.
+    # ------------------------------------------------------------------
+
+    healthcheck:
+      test: ["CMD-SHELL", "command -v nmap >/dev/null 2>&1 && command -v nuclei >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    restart: unless-stopped
+
+
+  # ----------------------------------------------------------
+  # Ollama — OPTIONAL local LLM runtime (opt-in).
+  # By default the stack uses the built-in zero-cost OpenCode
+  # models (`opencode/*`), requiring no API key or extra setup.
+  # Additional API-key providers can be connected directly from
+  # the Web UI Launch Form.
+  #
+  # To run a LOCAL model via Ollama instead:
+  #   1) configure OPENCODE_LOCAL_MODE=true in .opencode.env (or `./install.sh --init`)
+  #   2) start with:  docker compose --profile local-llm up -d
+  # Published on 127.0.0.1:11434 so `opencode` (network_mode: host)
+  # reaches it at http://127.0.0.1:11434/v1 without exposing it to LAN.
+  # ----------------------------------------------------------
+  ollama:
+    image: ollama/ollama:latest
+    container_name: batitong-ollama
+    restart: unless-stopped
+    profiles:
+      - local-llm
+    ports:
+      - "127.0.0.1:11434:11434"
+    environment:
+      - OLLAMA_HOST=0.0.0.0:11434
+      # Keep the model resident to avoid slow cold reloads between runs.
+      - OLLAMA_KEEP_ALIVE=-1
+      # Override with `OLLAMA_MODEL=... docker compose up` if desired.
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5-coder:7b}
+    volumes:
+      # Reuse the host model cache so the model is not re-downloaded.
+      - ~/.ollama:/root/.ollama
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        ollama serve &
+        echo "[ollama] waiting for server..."
+        until ollama list >/dev/null 2>&1; do sleep 1; done
+        echo "[ollama] ensuring model $${OLLAMA_MODEL} is present..."
+        ollama pull "$${OLLAMA_MODEL}" || echo "[ollama] pull failed; using cached model if available"
+        wait
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+
+  opencode:
+    build:
+      context: .
+      dockerfile: Dockerfile.opencode
+      network: host
+      args:
+        OPENCODE_VERSION: "${OPENCODE_VERSION:-1.18.35}"
+    container_name: opencode
+    stdin_open: true
+    tty: true
+    restart: unless-stopped
+
+    # Host networking — required so the MCP client inside opencode can reach an
+    # external MCP server (e.g. Burp Suite) that binds the HOST loopback
+    # (127.0.0.1:9876), and reaches opt-in local-llm Ollama at http://127.0.0.1:11434/v1.
+    network_mode: "host"
+
+    env_file:
+      - path: ./.opencode.env
+        required: false
+
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /etc/resolv.conf:/run/host-resolv.conf:ro
+      - ./conf/opencode-resolv.conf:/opt/batitong/opencode-resolv.conf:ro
+      - ./conf/egress-forwarder.py:/root/conf/egress-forwarder.py:ro
+      - ./conf/zen-gateway-forwarder.js:/root/conf/zen-gateway-forwarder.js:ro
+      - ./conf/apply-settings.sh:/root/conf/apply-settings.sh:ro
+      - ./batitong-settings:/root/.config/opencode/:rw
+      - ./batitong-settings:/root/.local/share/opencode/:rw
+      - ./batitong-settings/agents:/root/.opencode/agents/:rw
+      - ./reports:/root/.local/share/opencode/reports/:rw
+      - ./sessions:/root/.local/share/opencode/sessions/:rw
+      - ./workflows:/opt/batitong/mcp/server/src/tools/workflows/:rw
+      # Live MCP source — bind-mount the Python packages OVER the baked copy so
+      # edits to the MCP server (api/live_push.py, src/**) take effect with a
+      # `docker compose up -d opencode` restart, WITHOUT rebuilding the image.
+      # Only the source subdirs are mounted (NOT the whole ./mcp) so the baked
+      # virtualenv at /opt/batitong/mcp/server/.venv is preserved, not shadowed.
+      - ./mcp/src:/opt/batitong/mcp/server/src/:rw
+      - ./mcp/api:/opt/batitong/mcp/server/api/:rw
+      # Live dashboard data dir — SHARED with web-api (which reads ./mcp/data).
+      # Without this, dashboard_* pushes land inside the container and the
+      # web UI never sees them.
+      - ./mcp/data:/opt/batitong/mcp/server/data/:rw
+
+    environment:
+      - TERM=xterm-256color
+      - LANG=C.UTF-8
+
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/local/bin/opencode --version | grep -qx '1.18.35' && test -s /root/.config/opencode/opencode.json"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+
+  # ----------------------------------------------------------
+  # Web API — FastAPI gateway over the JSON storage (read-only,
+  # plus the POST /launch surface). Reached only through web-ui.
+  # ----------------------------------------------------------
+  web-api:
+    build:
+      context: ./docker
+      dockerfile: Dockerfile.api
+      network: host
+    container_name: batitong-web-api
+    working_dir: /app/mcp
+    env_file:
+      - path: ./.opencode.env
+        required: false
+    environment:
+      - BATITONG_API_HOST=0.0.0.0
+      - BATITONG_API_PORT=8888
+      # So ./batitong.sh -> `docker compose exec opencode` targets this stack.
+      - COMPOSE_PROJECT_NAME=batitong-stack
+      # Dashboard login password (from root .env). Empty = no login gate.
+      - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD:-}
+      # Optional E5 outbound LLM proxy pool settings (scoped strictly to opencode).
+      - BATITONG_PROXY_MODE=${BATITONG_PROXY_MODE:-direct_first}
+      - BATITONG_PROXY_URL=${BATITONG_PROXY_URL:-}
+      - BATITONG_PROXY_POOL=${BATITONG_PROXY_POOL:-}
+      - BATITONG_AUTO_PROXY_POOL=${BATITONG_AUTO_PROXY_POOL:-true}
+    volumes:
+      # App code + live JSON data directory (read at /app/mcp/data, which the
+      # MCP engine writes to via ./mcp/data — reports land in ./mcp/data/reports).
+      - ./:/app
+      # Required for POST /launch (docker compose exec opencode ...).
+      - /var/run/docker.sock:/var/run/docker.sock
+    expose:
+      - "8888"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8888/api/v1/health',timeout=4)).get('healthy') is True"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+    networks:
+      - batitong-web
+    restart: unless-stopped
+
+  # ----------------------------------------------------------
+  # Web UI — React SPA served by nginx, reverse-proxying /api
+  # (incl. WebSockets) to web-api. The only web port on the host.
+  # Open http://localhost:8080
+  #
+  # SECURITY: this dashboard is the control plane for an autonomous offensive
+  # engine (it can launch attacks and exposes an interactive worker terminal),
+  # so it binds to LOOPBACK ONLY by default. To reach it from another host,
+  # set DASHBOARD_BIND=0.0.0.0 (or a specific LAN IP) in .env AND set a strong
+  # DASHBOARD_PASSWORD — never expose it unauthenticated.
+  # ----------------------------------------------------------
+  web-ui:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      network: host
+    container_name: batitong-web-ui
+    ports:
+      - "${DASHBOARD_BIND:-127.0.0.1}:8080:8080"
+    depends_on:
+      web-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    networks:
+      - batitong-web
+    restart: unless-stopped

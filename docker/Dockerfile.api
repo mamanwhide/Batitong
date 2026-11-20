@@ -1,0 +1,62 @@
+# ============================================================
+# Batitong Web API (FastAPI gateway over the JSON storage)
+#
+# Serves /api/v1/* for the web frontend. The application code is
+# bind-mounted from the repository at runtime (see docker-compose.web.yml),
+# so this image only carries the runtime dependencies:
+#   - Python deps for api/http_server.py
+#   - the Docker CLI + compose plugin, required because POST /launch
+#     shells out to ./batitong.sh -> `docker compose exec opencode ...`
+#
+# Build context is ./docker (kept tiny on purpose — nothing is COPYed
+# from the repo, the code arrives via the bind mount).
+# ============================================================
+FROM python:3.12-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    DEBIAN_FRONTEND=noninteractive
+
+ARG DOCKER_CLI_VERSION=27.3.1
+ARG COMPOSE_VERSION=2.29.7
+
+# bash is needed by batitong.sh; curl/ca-certificates to fetch the Docker CLI.
+RUN set -eux; \
+    printf 'Acquire::ForceIPv4 "true";\nAcquire::Retries "5";\n' > /etc/apt/apt.conf.d/99net-resilient; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends bash curl ca-certificates; \
+    arch="$(uname -m)"; \
+    case "$arch" in \
+      x86_64)  dl_arch="x86_64";  cmp_arch="x86_64"  ;; \
+      aarch64) dl_arch="aarch64"; cmp_arch="aarch64" ;; \
+      *) echo "unsupported arch: $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -4 -fsSL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
+        "https://download.docker.com/linux/static/stable/${dl_arch}/docker-${DOCKER_CLI_VERSION}.tgz" -o /tmp/docker.tgz; \
+    tar -xzf /tmp/docker.tgz -C /tmp; \
+    install -m 0755 /tmp/docker/docker /usr/local/bin/docker; \
+    mkdir -p /usr/local/lib/docker/cli-plugins; \
+    curl -4 -fsSL --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 \
+        "https://github.com/docker/compose/releases/download/v${COMPOSE_VERSION}/docker-compose-linux-${cmp_arch}" \
+        -o /usr/local/lib/docker/cli-plugins/docker-compose; \
+    chmod +x /usr/local/lib/docker/cli-plugins/docker-compose; \
+    rm -rf /tmp/docker /tmp/docker.tgz; \
+    rm -rf /var/lib/apt/lists/*
+
+# Web API runtime deps (a focused subset of mcp/requirements.txt —
+# http_server.py only needs FastAPI + uvicorn[standard] + pydantic).
+RUN pip install \
+    "fastapi>=0.110.0" \
+    "uvicorn[standard]>=0.29.0" \
+    "pydantic>=2.0.0" \
+    "python-dotenv>=1.0.0" \
+    "python-multipart>=0.0.9"
+
+# Code is bind-mounted here at runtime (repository root -> /app).
+WORKDIR /app/mcp
+
+EXPOSE 8888
+
+# Bind 0.0.0.0 so the web-ui (nginx) container can reach it on the
+# internal bridge network. The port is NOT published to the host.
+CMD ["uvicorn", "api.http_server:app", "--host", "0.0.0.0", "--port", "8888"]

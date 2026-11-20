@@ -1,0 +1,1102 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ===========================================================================
+   Batitong — industrial-scifi-hud design tokens (dark-only)
+   ========================================================================= */
+:root {
+  /* VulneraX — dark surface set (crimson brand). Default when no theme is set. */
+  --bg: #0f1114;
+  --surface: #17191d;
+  --surface-alt: #1f2228;
+  --border: #2a2e35;
+  --text-primary: #f2f4f7;
+  --text-sec: #a8b0bd;
+  --text-muted: #6b7280;
+  --cyan: #ff4256;        /* brand crimson — primary interactive */
+  --amber: #ffab2e;       /* warning / high */
+  --green: #34d17f;       /* success / low */
+  --red: #ff4256;         /* error / critical */
+  --magenta: #e356c8;
+  --term-bg: #000000;
+  --term-green: #33ff33;
+
+  /* severity */
+  --sev-critical: #ff4256;
+  --sev-high: #ff8a3d;
+  --sev-medium: #ffc53d;
+  --sev-low: #34d17f;
+  --sev-info: #6b7280;
+
+  /* Persistent dark sidebar (VulneraX admin signature) — intentionally the
+     same in both themes, so it never gets overridden by the light block. */
+  --sidebar-bg: #14161a;
+  --sidebar-surface: #1c1f26;
+  --sidebar-border: #2a2e35;
+  --sidebar-fg: #c9ced8;
+  --sidebar-muted: #7b828f;
+  --sidebar-active-bg: rgba(255, 66, 86, 0.14);
+  --sidebar-active-fg: #ffffff;
+
+  --hud-radius: 12px;
+  --hud-chamfer: 12px;
+  color-scheme: dark;
+}
+
+/* ===========================================================================
+   Day mode — light-adapted HUD palette. Because every Tailwind color is bound
+   to these custom properties, overriding the tokens re-themes the whole app.
+   The report styles (.btng-*) are already paper-light and stay unchanged;
+   terminal + data-viz surfaces intentionally keep their vivid rendering.
+   ========================================================================= */
+:root[data-theme="light"] {
+  /* VulneraX — light corporate set (crimson brand on clean paper). */
+  --bg: #eef1f5;
+  --surface: #ffffff;
+  --surface-alt: #f3f5f8;
+  --border: #e2e6ec;
+  --text-primary: #1a1f26;
+  --text-sec: #4b5563;
+  --text-muted: #98a1af;
+  --cyan: #de1a34;        /* brand crimson — primary interactive */
+  --amber: #d97706;       /* warning / high */
+  --green: #16a34a;       /* success / low */
+  --red: #de1a34;         /* error / critical */
+  --magenta: #b4249e;
+  --term-bg: #0f1319;     /* terminal stays dark for machine-output contrast */
+  --term-green: #33ff33;
+
+  /* severity — legible ink on light surfaces */
+  --sev-critical: #de1a34;
+  --sev-high: #ea580c;
+  --sev-medium: #d99106;
+  --sev-low: #16a34a;
+  --sev-info: #98a1af;
+
+  color-scheme: light;
+}
+
+/* Grid backdrop: use a slate line at low opacity so it reads on light paper. */
+:root[data-theme="light"] body::before {
+  /* Clean corporate paper — no visible grid in light mode. */
+  opacity: 0;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background-color: var(--bg);
+  color: var(--text-primary);
+  font-family: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-feature-settings: "tnum" 1;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Faint grid backdrop for the HUD feel */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  background-image:
+    linear-gradient(var(--border) 1px, transparent 1px),
+    linear-gradient(90deg, var(--border) 1px, transparent 1px);
+  background-size: 48px 48px;
+  opacity: 0.02;
+}
+
+#root {
+  position: relative;
+  z-index: 1;
+}
+
+/* ---------------------------------------------------------------------------
+   Scrollbars
+   ------------------------------------------------------------------------- */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: var(--surface);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border: 2px solid var(--surface);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* ---------------------------------------------------------------------------
+   Focus ring — amber, high-contrast, keyboard-accessible
+   ------------------------------------------------------------------------- */
+:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 2px;
+}
+
+/* ---------------------------------------------------------------------------
+   Dialog / drawer motion (Radix). Honors reduced-motion.
+   ------------------------------------------------------------------------- */
+@keyframes hud-overlay-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes hud-drawer-in {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+.hud-overlay[data-state="open"] {
+  animation: hud-overlay-in 160ms ease-out;
+}
+.hud-drawer[data-state="open"] {
+  animation: hud-drawer-in 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hud-overlay[data-state="open"],
+  .hud-drawer[data-state="open"] {
+    animation: none;
+  }
+  .animate-pulse-live,
+  .animate-scanline {
+    animation: none !important;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   HUD utility classes
+   ------------------------------------------------------------------------- */
+@layer components {
+  /* Chamfered panel — the signature angled-corner HUD surface */
+  .hud-panel {
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--hud-radius);
+    box-shadow:
+      0 1px 2px rgba(16, 24, 40, 0.04),
+      0 1px 3px rgba(16, 24, 40, 0.06);
+  }
+
+  .hud-panel-alt {
+    background-color: var(--surface-alt);
+  }
+
+  /* Section label — uppercased, tracked, mono */
+  .hud-label {
+    font-family: "Inter", sans-serif;
+    text-transform: uppercase;
+    letter-spacing: 0.10em;
+    font-size: 0.6875rem;
+    font-weight: 600;
+    color: var(--text-sec);
+  }
+
+  .hud-heading {
+    font-family: "Montserrat", "Inter", sans-serif;
+    letter-spacing: 0.01em;
+    font-weight: 700;
+  }
+
+  .hud-divider {
+    height: 1px;
+    background: linear-gradient(
+      90deg,
+      transparent,
+      var(--border) 20%,
+      var(--border) 80%,
+      transparent
+    );
+  }
+
+  /* Live status dot */
+  .live-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 9999px;
+    background: var(--green);
+    box-shadow: 0 0 8px var(--green);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   Report markdown prose
+   ------------------------------------------------------------------------- */
+.report-prose {
+  color: var(--text-sec);
+  line-height: 1.7;
+  font-size: 0.9375rem;
+}
+.report-prose h1,
+.report-prose h2,
+.report-prose h3,
+.report-prose h4 {
+  font-family: "Montserrat", "Inter", sans-serif;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-primary);
+  margin: 1.5em 0 0.6em;
+  line-height: 1.25;
+}
+.report-prose h1 {
+  font-size: 1.5rem;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 0.3em;
+}
+.report-prose h2 {
+  font-size: 1.25rem;
+  color: var(--cyan);
+}
+.report-prose h3 {
+  font-size: 1.05rem;
+  color: var(--amber);
+}
+.report-prose p {
+  margin: 0.7em 0;
+}
+.report-prose a {
+  color: var(--cyan);
+  text-decoration: underline;
+}
+.report-prose strong {
+  color: var(--text-primary);
+}
+.report-prose code {
+  font-family: "JetBrains Mono", "IBM Plex Mono", monospace;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  padding: 0.1em 0.4em;
+  font-size: 0.85em;
+  color: var(--term-green);
+}
+.report-prose pre {
+  background: var(--term-bg);
+  border: 1px solid var(--border);
+  padding: 1em;
+  overflow-x: auto;
+  margin: 1em 0;
+}
+.report-prose pre code {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  color: var(--term-green);
+}
+.report-prose ul,
+.report-prose ol {
+  margin: 0.7em 0;
+  padding-left: 1.5em;
+}
+.report-prose li {
+  margin: 0.3em 0;
+}
+.report-prose blockquote {
+  border-left: 3px solid var(--cyan);
+  padding-left: 1em;
+  margin: 1em 0;
+  color: var(--text-muted);
+}
+.report-prose table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 1em 0;
+}
+.report-prose th,
+.report-prose td {
+  border: 1px solid var(--border);
+  padding: 0.5em 0.8em;
+  text-align: left;
+}
+.report-prose th {
+  background: var(--surface-alt);
+  font-family: "JetBrains Mono", "IBM Plex Mono", monospace;
+  text-transform: uppercase;
+  font-size: 0.75rem;
+  letter-spacing: 0.08em;
+  color: var(--text-sec);
+}
+.report-prose hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 1.5em 0;
+}
+
+/* ---------------------------------------------------------------------------
+   Print — "Export PDF" prints only the report region on white paper.
+   --------------------------------------------------------------------------- */
+@media print {
+  body {
+    background: #ffffff;
+  }
+  /* Hide the whole app, then reveal only the report region. */
+  body * {
+    visibility: hidden;
+  }
+  .report-print,
+  .report-print * {
+    visibility: visible;
+  }
+  .report-print {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    border: 0;
+    background: #ffffff;
+    color: #000000;
+  }
+  /* Hide on-screen-only controls (toolbar buttons) when printing. */
+  .print-hidden {
+    display: none !important;
+  }
+  /* Force legible ink on paper regardless of the HUD palette. */
+  .report-print .report-prose,
+  .report-print .report-prose p,
+  .report-print .report-prose li,
+  .report-print .report-prose td,
+  .report-print .report-prose th,
+  .report-print .report-prose h1,
+  .report-print .report-prose h2,
+  .report-print .report-prose h3,
+  .report-print .report-prose h4,
+  .report-print .report-prose strong {
+    color: #000000 !important;
+  }
+  .report-print .report-prose pre,
+  .report-print .report-prose code {
+    background: #f3f3f3 !important;
+    color: #111111 !important;
+    border-color: #cccccc !important;
+  }
+  .report-print .report-prose a {
+    color: #0a4a66 !important;
+  }
+}
+
+/* ===========================================================================
+   Batitong — Professional PDF report (white paper, light-adapted palette)
+   ========================================================================= */
+:root {
+  --btng-brand: #c0142b;
+  --btng-accent: #e02840;
+  --btng-ink: #1a2329;
+  --btng-ink-soft: #46555f;
+  --btng-line: #d7dee2;
+  --btng-line-soft: #e9eef0;
+  --btng-paper: #ffffff;
+  --btng-paper-alt: #f5f8f9;
+}
+
+/* On-screen: centred "paper" sheet on a neutral backdrop. */
+.btng-report {
+  background: var(--btng-paper);
+  color: var(--btng-ink);
+  font-family: "Inter", system-ui, sans-serif;
+  font-size: 13px;
+  line-height: 1.62;
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 0;
+  box-shadow: 0 0 0 1px var(--btng-line), 0 18px 50px rgba(0, 0, 0, 0.45);
+}
+.btng-report .btng-mono {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+}
+.btng-report .btng-muted {
+  color: var(--btng-ink-soft);
+  font-style: italic;
+}
+.btng-report .btng-cap {
+  text-transform: capitalize;
+}
+.btng-report a {
+  color: var(--btng-brand);
+  text-decoration: underline;
+}
+.btng-report strong {
+  color: var(--btng-ink);
+  font-weight: 700;
+}
+
+/* --- section + headings --- */
+.btng-section {
+  padding: 26px 40px 30px;
+  border-top: 1px solid var(--btng-line-soft);
+}
+.btng-h2 {
+  font-family: "Montserrat", "Inter", sans-serif;
+  font-size: 17px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--btng-brand);
+  margin: 4px 0 14px;
+  padding-bottom: 7px;
+  border-bottom: 2px solid var(--btng-brand);
+}
+.btng-section + .btng-section .btng-h2:not(:first-child),
+.btng-h2:not(:first-of-type) {
+  margin-top: 26px;
+}
+.btng-h3 {
+  font-family: "Montserrat", "Inter", sans-serif;
+  font-size: 13.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--btng-accent);
+  margin: 18px 0 8px;
+}
+.btng-report p {
+  margin: 8px 0;
+}
+
+/* --- cover page --- */
+.btng-cover {
+  min-height: 1020px;
+  background:
+    radial-gradient(120% 70% at 80% -10%, rgba(222, 26, 52, 0.14), transparent 60%),
+    linear-gradient(180deg, #17110f 0%, #1e1214 100%);
+  color: #f4ecec;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 56px 48px;
+  border-top: 0;
+}
+.btng-cover-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  border-bottom: 1px solid rgba(222, 26, 52, 0.35);
+  padding-bottom: 16px;
+}
+.btng-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.btng-brand-mark {
+  color: var(--btng-accent);
+  font-size: 26px;
+  line-height: 1;
+}
+.btng-brand-name {
+  font-family: "Montserrat", "Inter", sans-serif;
+  font-weight: 800;
+  font-size: 22px;
+  letter-spacing: 0.22em;
+  color: #ffffff;
+}
+.btng-brand-sub {
+  font-size: 11px;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: #cbb2b6;
+}
+.btng-cover-mid {
+  padding: 40px 0;
+}
+.btng-cover-kicker {
+  font-size: 12px;
+  letter-spacing: 0.28em;
+  text-transform: uppercase;
+  color: var(--btng-accent);
+  margin-bottom: 18px;
+}
+.btng-cover-title {
+  font-family: "Montserrat", "Inter", sans-serif;
+  font-size: 52px;
+  font-weight: 800;
+  line-height: 1.05;
+  letter-spacing: 0.01em;
+  margin: 0 0 26px;
+  color: #ffffff;
+}
+.btng-cover-target {
+  font-family: "JetBrains Mono", "IBM Plex Mono", monospace;
+  font-size: 22px;
+  color: #f2dadd;
+  margin-bottom: 22px;
+}
+.btng-cover-risk {
+  display: inline-block;
+  padding: 8px 18px;
+  border-radius: 2px;
+  color: #ffffff;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  font-size: 13px;
+}
+.btng-cover-foot {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 16px;
+  border-top: 1px solid rgba(222, 26, 52, 0.35);
+  padding-top: 18px;
+}
+.btng-cover-foot > div {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 13px;
+  color: #ece0e1;
+}
+.btng-cover-foot span {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #b58f95;
+}
+
+/* --- tables --- */
+.btng-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 10px 0 14px;
+  font-size: 12.5px;
+}
+.btng-table th,
+.btng-table td {
+  border: 1px solid var(--btng-line);
+  padding: 7px 11px;
+  text-align: left;
+  vertical-align: top;
+}
+.btng-table thead th {
+  background: var(--btng-brand);
+  color: #ffffff;
+  text-transform: uppercase;
+  font-size: 11px;
+  letter-spacing: 0.07em;
+  font-weight: 700;
+}
+.btng-table tbody th {
+  background: var(--btng-paper-alt);
+  color: var(--btng-ink-soft);
+  text-transform: uppercase;
+  font-size: 10.5px;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+  width: 1%;
+}
+.btng-table tbody tr:nth-child(even) td {
+  background: #fbfcfd;
+}
+
+/* --- severity pill --- */
+.btng-pill {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+
+/* --- severity summary cards --- */
+.btng-sevgrid {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 10px;
+  margin: 8px 0 6px;
+}
+.btng-sevcard {
+  border: 1px solid var(--btng-line);
+  border-top: 3px solid var(--btng-ink-soft);
+  background: var(--btng-paper-alt);
+  padding: 12px 8px;
+  text-align: center;
+}
+.btng-sevcard-total {
+  border-top-color: var(--btng-brand);
+  background: #fbeaec;
+}
+.btng-sevcard-n {
+  font-family: "Montserrat", "Inter", sans-serif;
+  font-size: 26px;
+  font-weight: 800;
+  line-height: 1;
+  color: var(--btng-ink);
+}
+.btng-sevcard-l {
+  margin-top: 5px;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--btng-ink-soft);
+}
+
+/* --- remediation buckets --- */
+.btng-rem {
+  border: 1px solid var(--btng-line);
+  border-left: 4px solid var(--btng-brand);
+  margin: 10px 0;
+  background: var(--btng-paper-alt);
+}
+.btng-rem-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--btng-line);
+  background: #fbeaec;
+}
+.btng-rem-title {
+  font-family: "Montserrat", "Inter", sans-serif;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--btng-brand);
+  font-size: 13px;
+}
+.btng-rem-note {
+  font-size: 11px;
+  color: var(--btng-ink-soft);
+}
+.btng-rem-list {
+  margin: 0;
+  padding: 10px 14px 12px 14px;
+  list-style: none;
+}
+.btng-rem-list li {
+  margin: 5px 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* --- attack-chain timeline (P3) --- */
+.btng-chain {
+  border: 1px solid var(--btng-line);
+  border-left: 4px solid var(--btng-brand);
+  background: var(--btng-paper-alt);
+  margin: 12px 0;
+  break-inside: avoid;
+}
+.btng-chain-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--btng-line);
+  background: #fbeaec;
+}
+.btng-chain-title {
+  font-family: "Montserrat", "Inter", sans-serif;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--btng-brand);
+  font-size: 13px;
+}
+.btng-chain-badges {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--btng-ink-soft);
+}
+.btng-chain-steps {
+  list-style: none;
+  margin: 0;
+  padding: 12px 16px;
+}
+.btng-chain-step {
+  position: relative;
+  display: flex;
+  gap: 12px;
+  padding: 0 0 14px;
+}
+.btng-chain-step:last-child {
+  padding-bottom: 0;
+}
+/* vertical connector between the numbered nodes */
+.btng-chain-step:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 12px;
+  top: 26px;
+  bottom: 0;
+  width: 2px;
+  background: var(--btng-line);
+}
+.btng-chain-node {
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+  border-radius: 999px;
+  color: #ffffff;
+  font-family: "Montserrat", "Inter", sans-serif;
+  font-weight: 700;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1;
+}
+.btng-chain-body {
+  flex: 1;
+  padding-top: 2px;
+}
+.btng-chain-step-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  color: var(--btng-ink);
+  font-size: 13px;
+}
+.btng-chain-step-meta {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--btng-ink-soft);
+}
+.btng-report .btng-chain-step-note {
+  margin: 5px 0 0;
+  font-size: 11.5px;
+  color: var(--btng-ink);
+}
+
+/* --- primary-impact hero (bug-bounty, P3) --- */
+.btng-hero {
+  border: 1px solid var(--btng-line);
+  border-left: 5px solid var(--btng-brand);
+  background: var(--btng-paper-alt);
+  padding: 14px 16px;
+  margin: 12px 0;
+  break-inside: avoid;
+}
+.btng-hero-tag {
+  display: inline-block;
+  color: #ffffff;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-size: 10.5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+}
+.btng-hero-title {
+  font-family: "Montserrat", "Inter", sans-serif;
+  font-weight: 700;
+  font-size: 18px;
+  color: var(--btng-ink);
+  margin: 8px 0 4px;
+}
+.btng-hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: 11.5px;
+  color: var(--btng-ink-soft);
+  margin-bottom: 6px;
+}
+.btng-report .btng-hero-impact {
+  margin: 4px 0 0;
+  color: var(--btng-ink);
+}
+.btng-report .btng-hero-chain {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--btng-ink);
+}
+
+/* --- MITRE ATT&CK matrix (P3) --- */
+.btng-report .btng-mitre-tactic-row th {
+  background: #1e1214;
+  color: #f2dadd;
+  font-family: "Montserrat", "Inter", sans-serif;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-size: 11px;
+  text-align: left;
+  width: auto;
+}
+.btng-mitre-table td .btng-pill {
+  margin-right: 4px;
+}
+
+/* --- finding card --- */
+.btng-finding {
+  border: 1px solid var(--btng-line);
+  margin: 18px 0;
+  break-inside: avoid;
+}
+.btng-finding-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 14px;
+  color: #ffffff;
+}
+.btng-finding-no {
+  font-family: "JetBrains Mono", "IBM Plex Mono", monospace;
+  font-size: 13px;
+  opacity: 0.85;
+}
+.btng-finding-title {
+  flex: 1;
+  font-family: "Montserrat", "Inter", sans-serif;
+  font-weight: 700;
+  font-size: 15px;
+  letter-spacing: 0.01em;
+}
+.btng-finding-sev {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  border: 1px solid rgba(255, 255, 255, 0.6);
+  padding: 2px 9px;
+  border-radius: 999px;
+}
+.btng-meta {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 0 18px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--btng-line);
+}
+.btng-field {
+  display: flex;
+  gap: 8px;
+  padding: 3px 0;
+  font-size: 12px;
+  border-bottom: 1px dotted rgba(0, 0, 0, 0.08);
+}
+.btng-field-k {
+  flex: 0 0 116px;
+  text-transform: uppercase;
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  color: var(--btng-ink-soft);
+  padding-top: 1px;
+}
+.btng-field-v {
+  flex: 1;
+  color: var(--btng-ink);
+  word-break: break-word;
+}
+.btng-vector {
+  padding: 6px 14px;
+  font-size: 11px;
+  color: var(--btng-ink-soft);
+  border-bottom: 1px solid var(--btng-line);
+}
+.btng-vector span {
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-right: 8px;
+}
+.btng-vector code {
+  font-family: "JetBrains Mono", "IBM Plex Mono", monospace;
+  color: var(--btng-ink);
+}
+
+/* --- finding sub-blocks --- */
+.btng-fblock {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--btng-line-soft);
+}
+.btng-fblock:last-child {
+  border-bottom: 0;
+}
+.btng-fblock-h {
+  font-family: "Montserrat", "Inter", sans-serif;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--btng-brand);
+  margin: 0 0 6px;
+}
+
+/* --- verification / severity-adjustment callout (issue-B #7) --- */
+.btng-gate {
+  border: 1px solid #e6c200;
+  border-left: 4px solid #b8860b;
+  background: #fdf8e3;
+  padding: 8px 12px;
+  margin: 10px 14px;
+  font-size: 11.5px;
+}
+.btng-gate-k {
+  display: block;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-size: 10px;
+  color: #8a6d00;
+  margin-bottom: 3px;
+}
+.btng-report .btng-gate p {
+  margin: 0;
+  color: var(--btng-ink);
+}
+.btng-gate code {
+  font-family: "JetBrains Mono", "IBM Plex Mono", monospace;
+  background: rgba(0, 0, 0, 0.06);
+  padding: 0 3px;
+}
+.btng-ev-k {
+  margin: 9px 0 4px;
+  font-size: 10.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--btng-ink-soft);
+}
+.btng-pre {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 11.5px;
+  line-height: 1.5;
+  background: #141013;
+  color: #c9f5d6;
+  border: 1px solid #0d0a0b;
+  border-radius: 3px;
+  padding: 10px 12px;
+  margin: 4px 0;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.btng-refs {
+  margin: 0;
+  padding-left: 18px;
+}
+.btng-refs li {
+  margin: 3px 0;
+}
+
+/* --- markdown prose inside report --- */
+.btng-prose {
+  font-size: 12.5px;
+  line-height: 1.62;
+  color: var(--btng-ink);
+}
+.btng-prose p { margin: 6px 0; }
+.btng-prose ul,
+.btng-prose ol { margin: 6px 0; padding-left: 20px; }
+.btng-prose li { margin: 3px 0; }
+.btng-prose code {
+  font-family: "JetBrains Mono", "IBM Plex Mono", monospace;
+  background: var(--btng-paper-alt);
+  border: 1px solid var(--btng-line);
+  padding: 0.05em 0.35em;
+  font-size: 0.9em;
+  color: #c0142b;
+}
+.btng-prose pre {
+  background: #141013;
+  color: #c9f5d6;
+  border-radius: 3px;
+  padding: 10px 12px;
+  overflow-x: auto;
+}
+.btng-prose pre code {
+  background: transparent;
+  border: 0;
+  color: inherit;
+}
+.btng-prose a { color: var(--btng-brand); }
+.btng-prose strong { color: var(--btng-ink); }
+
+.btng-end {
+  text-align: center;
+  padding: 22px;
+  color: var(--btng-ink-soft);
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  border-top: 1px solid var(--btng-line-soft);
+}
+
+/* On-screen wrapper backdrop for the report page. */
+.btng-report-stage {
+  background: #141013;
+  padding: 24px 0 60px;
+}
+
+/* --- page breaks --- */
+.btng-page {
+  break-after: page;
+  page-break-after: always;
+}
+
+/* ===========================================================================
+   Print — emit ONLY the professional report on white paper.
+   ========================================================================= */
+@media print {
+  @page {
+    size: A4;
+    margin: 14mm 12mm;
+  }
+  .btng-report-stage {
+    background: #ffffff !important;
+    padding: 0 !important;
+  }
+  body * {
+    visibility: hidden;
+  }
+  .btng-report,
+  .btng-report * {
+    visibility: visible;
+  }
+  .btng-report {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    max-width: none;
+    margin: 0;
+    box-shadow: none;
+  }
+  .btng-print-hidden {
+    display: none !important;
+  }
+  /* Keep the dark cover full-bleed and force colours to print. */
+  .btng-report,
+  .btng-report * {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .btng-cover {
+    min-height: 0;
+    height: 100vh;
+  }
+  .btng-finding,
+  .btng-rem,
+  .btng-table tr {
+    break-inside: avoid;
+  }
+  .btng-h2,
+  .btng-h3,
+  .btng-fblock-h {
+    break-after: avoid;
+  }
+}
+

@@ -1,0 +1,51 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "opencode/big-pickle",
+  "mcp": {
+    "batitong": {
+      "type": "local",
+      "command": [".venv/bin/python3", "-m", "src.server"],
+      "timeout": 36000000,
+      "enabled": true
+    }
+  },
+  "permission": {
+    "*": "allow",
+    "bash": "deny",
+    "edit": "deny",
+    "write": "deny",
+    "patch": "deny",
+    "read": {
+      "*": "deny",
+      "../conf/agents/*": "allow"
+    },
+    "glob": "deny",
+    "grep": "deny",
+    "list": "deny",
+    "webfetch": "deny",
+    "websearch": "deny"
+  },
+  "tools": {
+    "bash": false,
+    "edit": false,
+    "write": false,
+    "patch": false,
+    "read": true,
+    "glob": false,
+    "grep": false,
+    "list": false,
+    "webfetch": false,
+    "websearch": false
+  },
+  "agent": {
+    "title": {
+      "disable": true
+    },
+    "pentest": {
+      "mode": "primary",
+      "model": "opencode/big-pickle",
+      "prompt": "{file:../conf/agents/pentest.md}"
+    }
+  }
+}
+

@@ -1,0 +1,14 @@
+# Batitong MCP Server Dependencies
+# NOTE: fastmcp 2.9.x is incompatible with pydantic >= 2.11 (fastmcp/settings.py
+# defines a field with both default and default_factory, which pydantic 2.11 turned
+# from a deprecation warning into a hard TypeError, crashing the MCP server on import).
+# Keep pydantic pinned below 2.11 until fastmcp is upgraded to a 2.11-compatible release.
+fastmcp>=2.0.0,<2.10
+docker>=7.0.0
+pydantic>=2.0.0,<2.11
+python-dotenv>=1.0.0
+
+# Web API (frontend gateway) — api/http_server.py
+fastapi>=0.110.0
+uvicorn[standard]>=0.29.0
+

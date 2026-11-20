@@ -1,0 +1,189 @@
+name: batitong-stack
+
+networks:
+  batitong-web:
+    driver: bridge
+
+services:
+
+  batitong:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      network: host
+    container_name: batitong
+    user: "0:0"
+    network_mode: "host"
+
+    # GPU support (Compose v2 compatible — uncomment when NVIDIA Container Toolkit is installed)
+    # gpus: all
+
+    environment:
+      - DM_MODE=default
+      - NVD_API_KEY=${NVD_API_KEY:-}
+      # - NVIDIA_VISIBLE_DEVICES=all
+      # - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ~/.kube:/root/.kube:ro
+      - ~/.android:/root/.android:ro
+      - ./mcp/data/uploads:/uploads:rw
+
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+
+    healthcheck:
+      test: ["CMD-SHELL", "command -v nmap >/dev/null 2>&1 && command -v nuclei >/dev/null 2>&1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+    restart: unless-stopped
+
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: batitong-ollama
+    restart: unless-stopped
+    profiles:
+      - local-llm
+    ports:
+      - "127.0.0.1:11434:11434"
+    environment:
+      - OLLAMA_HOST=0.0.0.0:11434
+      - OLLAMA_KEEP_ALIVE=-1
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen2.5-coder:7b}
+    volumes:
+      - ~/.ollama:/root/.ollama
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        ollama serve &
+        echo "[ollama] waiting for server..."
+        until ollama list >/dev/null 2>&1; do sleep 1; done
+        echo "[ollama] ensuring model $${OLLAMA_MODEL} is present..."
+        ollama pull "$${OLLAMA_MODEL}" || echo "[ollama] pull failed; using cached model if available"
+        wait
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+
+  opencode:
+    build:
+      context: .
+      dockerfile: Dockerfile.opencode
+      network: host
+      args:
+        OPENCODE_VERSION: "${OPENCODE_VERSION:-1.18.35}"
+    container_name: opencode
+    stdin_open: true
+    tty: true
+    restart: unless-stopped
+    network_mode: "host"
+
+    env_file:
+      - path: ./.opencode.env
+        required: false
+
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /etc/resolv.conf:/run/host-resolv.conf:ro
+      - ./conf/opencode-resolv.conf:/opt/batitong/opencode-resolv.conf:ro
+      - ./conf/egress-forwarder.py:/root/conf/egress-forwarder.py:ro
+      - ./conf/zen-gateway-forwarder.js:/root/conf/zen-gateway-forwarder.js:ro
+      - ./conf/apply-settings.sh:/root/conf/apply-settings.sh:ro
+      - ./batitong-settings:/root/.config/opencode/:rw
+      - ./batitong-settings:/root/.local/share/opencode/:rw
+      - ./batitong-settings/agents:/root/.opencode/agents/:rw
+      - ./reports:/root/.local/share/opencode/reports/:rw
+      - ./sessions:/root/.local/share/opencode/sessions/:rw
+      - ./workflows:/opt/batitong/mcp/server/src/tools/workflows/:rw
+      - ./mcp/src:/opt/batitong/mcp/server/src/:rw
+      - ./mcp/api:/opt/batitong/mcp/server/api/:rw
+      - ./mcp/data:/opt/batitong/mcp/server/data/:rw
+
+    environment:
+      - TERM=xterm-256color
+      - LANG=C.UTF-8
+
+    healthcheck:
+      test: ["CMD-SHELL", "/usr/local/bin/opencode --version | grep -qx '1.18.35' && test -s /root/.config/opencode/opencode.json"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+
+
+  # ----------------------------------------------------------
+  # Web API — FastAPI gateway over the JSON storage (read-only,
+  # plus the POST /launch surface). Reached only through web-ui.
+  # ----------------------------------------------------------
+  web-api:
+    build:
+      context: ./docker
+      dockerfile: Dockerfile.api
+      network: host
+    container_name: batitong-web-api
+    working_dir: /app/mcp
+    env_file:
+      - path: ./.opencode.env
+        required: false
+    environment:
+      - BATITONG_API_HOST=0.0.0.0
+      - BATITONG_API_PORT=8888
+      # So ./batitong.sh -> `docker compose exec opencode` targets this stack.
+      - COMPOSE_PROJECT_NAME=batitong-stack
+      - DASHBOARD_PASSWORD=${DASHBOARD_PASSWORD:-}
+      - BATITONG_PROXY_MODE=${BATITONG_PROXY_MODE:-direct_first}
+      - BATITONG_PROXY_URL=${BATITONG_PROXY_URL:-}
+      - BATITONG_PROXY_POOL=${BATITONG_PROXY_POOL:-}
+      - BATITONG_AUTO_PROXY_POOL=${BATITONG_AUTO_PROXY_POOL:-true}
+    volumes:
+      # App code + live JSON data directory (read at /app/mcp/data).
+      - ./:/app
+      # Required for POST /launch (docker compose exec opencode ...).
+      - /var/run/docker.sock:/var/run/docker.sock
+    expose:
+      - "8888"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8888/api/v1/health',timeout=4)).get('healthy') is True"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+    networks:
+      - batitong-web
+    restart: unless-stopped
+
+  # ----------------------------------------------------------
+  # Web UI — React SPA served by nginx, reverse-proxying /api
+  # (incl. WebSockets) to web-api. Loopback-bound by default.
+  # ----------------------------------------------------------
+  web-ui:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      network: host
+    container_name: batitong-web-ui
+    ports:
+      - "${DASHBOARD_BIND:-127.0.0.1}:8080:8080"
+    depends_on:
+      web-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    networks:
+      - batitong-web
+    restart: unless-stopped

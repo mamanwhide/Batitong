@@ -1,0 +1,14 @@
+{
+  "servers": [
+    {
+      "id": "burp",
+      "label": "Burp Suite",
+      "transport": "remote",
+      "url": "http://127.0.0.1:9876/",
+      "command": "",
+      "enabled": false,
+      "scope": "",
+      "notes": "PortSwigger \u201cMCP Server\u201d extension (SSE). Scope-constrained DAST via the burp-dynamic-analysis skill."
+    }
+  ]
+}
