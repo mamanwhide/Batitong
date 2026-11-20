@@ -1,0 +1,57 @@
+name: Bug Report
+description: Something isn't working as expected in Batitong's own control plane (not a pentest finding from using the tool)
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please note: this is for issues in
+        **Batitong's own code** (dashboard, MCP server, agent orchestration, Docker stack).
+        Found a vulnerability in Batitong itself (not a pentest result)? Please use
+        [Security Advisories](https://github.com/mamanwhide/Batitong/security/advisories/new)
+        instead of a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: Version / commit
+      description: Output of `git rev-parse HEAD` and/or the release tag you're on
+      placeholder: "v1.0.0 / a1d4a0b"
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - opencode container (agents / MCP server)
+        - batitong toolbox container
+        - web-api (FastAPI backend)
+        - web-ui (React dashboard)
+        - Docker Compose / install scripts
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the bug, and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands run (`docker compose ...`, launch prompt, etc.)
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: |
+        `docker compose logs opencode` / `web-api` / etc. Please REDACT any real target
+        hostnames/IPs, credentials, or findings before pasting.
+      render: shell

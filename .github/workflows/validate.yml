@@ -1,0 +1,90 @@
+name: Validate
+
+# Lightweight, build-free validation for every push/PR: the full stack (Kali toolbox,
+# OpenCode binary, Playwright/Chromium) is far too heavy to rebuild in CI on every change.
+# This instead runs the project's own static invariant checks (PGRS novelty validator,
+# agent/skill resource mirroring), config syntax checks, and frontend lint/typecheck/test —
+# the same checks CONTRIBUTING.md asks contributors to run locally before opening a PR.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  pgrs-invariants:
+    name: PGRS novelty + resource validators
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Research/audit_novelty.py (expects 7/7 VERIFIED)
+        run: python3 Research/audit_novelty.py
+      - name: scripts/validate-iatt-resources.cjs
+        run: node scripts/validate-iatt-resources.cjs
+
+  python-syntax:
+    name: Python syntax (MCP API + tools)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Compile-check every tracked .py file
+        run: |
+          set -e
+          find mcp -name '*.py' -print0 | xargs -0 -n1 python3 -m py_compile
+
+  js-syntax:
+    name: JS syntax (conf/*.js, scripts/*.cjs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: node --check every tracked .js/.cjs file (excluding frontend)
+        run: |
+          set -e
+          find conf scripts -name '*.js' -o -name '*.cjs' | while read -r f; do
+            node --check "$f"
+          done
+
+  compose-config:
+    name: Docker Compose config syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: docker compose config -q (prod + dev)
+        run: |
+          cp -n .env.example .env
+          docker compose config -q
+          docker compose -f docker-compose-dev.yml config -q
+
+  frontend:
+    name: Frontend lint + typecheck + unit tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test

@@ -7,6 +7,8 @@
 [![DOI: 10.32604/jcs.2026.092226](https://img.shields.io/badge/DOI-10.32604%2Fjcs.2026.092226-blue.svg)](https://doi.org/10.32604/jcs.2026.092226)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![OpenCode: v1.18.35](https://img.shields.io/badge/OpenCode-v1.18.35-00e5ff.svg)](Dockerfile.opencode)
+[![Validate](https://github.com/mamanwhide/Batitong/actions/workflows/validate.yml/badge.svg)](https://github.com/mamanwhide/Batitong/actions/workflows/validate.yml)
+[![Release](https://img.shields.io/github/v/release/mamanwhide/Batitong?label=release)](https://github.com/mamanwhide/Batitong/releases)
 [![GitHub stars](https://img.shields.io/github/stars/mamanwhide/Batitong.svg?style=social&label=Star)](https://github.com/mamanwhide/Batitong)
 
 [Full Documentation](docs/full.md) · [MCP Boundary](docs/mcp.md) · [Documentation Index](docs/README.md) · [License](LICENSE)
@@ -836,6 +838,10 @@ If you use Batitong or the Proof-Gated Reliability Scaffold (PGRS) pattern in ac
 ## Contributing
 
 Batitong is open source and welcomes contributions, whether adding specialist agents (`conf/agents/`), integrating tools (`Dockerfile` / `setup*.sh`), creating workflows ([`mcp/WORKFLOW_GUIDE.md`](mcp/WORKFLOW_GUIDE.md)), or improving documentation ([`docs/full.md`](docs/full.md)).
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full guide (local dev setup, validators to run
+before opening a PR, commit conventions), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and
+[CHANGELOG.md](CHANGELOG.md) for release history. Found a vulnerability in Batitong's own code?
+Please follow [SECURITY.md](SECURITY.md)'s private disclosure process instead of a public issue.
 
 ---
 

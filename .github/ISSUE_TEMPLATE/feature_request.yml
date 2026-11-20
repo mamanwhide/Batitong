@@ -1,0 +1,30 @@
+name: Feature Request
+description: Suggest a new agent, MCP tool, workflow, skill, or control-plane capability
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: What gap in coverage, reliability, or usability does this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed approach
+      description: |
+        New specialist agent? Which technology plane / CVE class does it cover?
+        New MCP tool/workflow? Which existing tool/technique does it wrap?
+        New dashboard feature? Sketch the UX if relevant.
+    validations:
+      required: true
+  - type: checkboxes
+    id: roe-impact
+    attributes:
+      label: Rules-of-Engagement impact
+      description: Check all that apply
+      options:
+        - label: This expands the exploitation ceiling (requires RoE review in the relevant agent `.md`)
+        - label: This touches the MCP executor allow-list / permission model
+        - label: No RoE/scope impact

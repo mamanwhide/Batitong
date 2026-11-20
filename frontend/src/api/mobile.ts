@@ -103,7 +103,7 @@ export const mobileApi = {
 export function logcatWsUrl(serial: string, tag = "", level = "V"): string {
   const proto = window.location.protocol === "https:" ? "wss" : "ws";
   const host = window.location.host;
-  let url = `${proto}://${host}${API_BASE}/mobile/logcat/${encodeURIComponent(serial)}`;
+  const url = `${proto}://${host}${API_BASE}/mobile/logcat/${encodeURIComponent(serial)}`;
   const params = new URLSearchParams();
   if (tag) params.set("tag", tag);
   if (level && level !== "V") params.set("level", level);
