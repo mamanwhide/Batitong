@@ -42,6 +42,9 @@ Reliability Scaffold (PGRS)** pattern, as published in the *Journal of Cyber Sec
   exactly one live campaign at a time, with session-resume across fail-overs.
 - **Dynamic DNS liveness probing** and **build-time Docker daemon DNS guard** for reliable
   builds/launches across roaming networks.
+- **CI**: a build-free `Validate` workflow (PGRS novelty validator, agent/skill resource
+  mirroring, Python/JS syntax, Docker Compose config, frontend lint/typecheck/test) runs on
+  every push and PR.
 
 ### Security
 
