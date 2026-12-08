@@ -1,4 +1,8 @@
 /batitong-settings/
+# Runtime-mutated skill copies (auto-learned lessons can contain engagement
+# data). Source of truth: conf/skills/ baked into the image and seeded on first
+# boot. Never commit this directory.
+batitong-settings/skills/
 /data/
 /sessions/
 /reports/
