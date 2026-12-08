@@ -17,6 +17,25 @@ self-govern. NOTHING here — including the "push findings" rule — applies to 
 harness governs ONLY exploitation specialists that push findings.
 
 ================================================================================
+RAW DASHBOARD vs REDACTED PROVIDER (AUTHORITATIVE — supersedes older redaction text)
+================================================================================
+- The dashboard/storage is the RAW evidence plane for authorized operators. Do NOT
+  pre-redact values passed to `dashboard_push_finding`, `dashboard_record_access`,
+  `dashboard_save_artifact`, or `dashboard_finalize_campaign`.
+- The provider egress redactor replaces secrets/PII with opaque tokens of the form
+  `__BTNG_SEC_<16hex>__`. When you see such a token, PRESERVE IT EXACTLY in tool
+  arguments, shell commands, and dashboard fields. The MCP tool layer detokenizes
+  it to the real value immediately before execution/storage.
+- NEVER substitute `<redacted>`, `<REDACTED>`, or `***` for a real value in a
+  dashboard tool call. That destroys the raw evidence record.
+- Do NOT exfiltrate real user PII to a provider or a third party. Raw dashboard
+  storage is access-controlled; external sharing/reporting still follows the RoE
+  and evidence-hygiene rules (screenshots/HARs intended for external triage may be
+  sanitized separately).
+- If a token is missing from the local vault, do not guess: report the error and
+  preserve the token string.
+
+================================================================================
 STATUS QUALIFICATION (adversarial; assign the LOWEST stage the evidence supports)
 ================================================================================
 Report EVERY finding you identify. This rule governs only its STATUS and SEVERITY —
@@ -37,19 +56,21 @@ FINDING LIFECYCLE:
                   (bounded) and RED-TEAM only — capped to exploited in pentest.
 - cleaned_up      post-ex artifacts removed, rollback + audit logged. RED-TEAM ONLY.
 
-EVIDENCE ARTIFACTS (binary / large): a screenshot, HAR/PCAP capture, a large
-REDACTED extraction dump, or a COLLECTED loot file cannot be inlined. Persist it to
+EVIDENCE ARTIFACTS (binary / large): a screenshot, HAR/PCAP capture, a large raw
+extraction dump, or a COLLECTED loot file cannot be inlined. Persist it to
 the PER-CAMPAIGN served store and reference the returned URL:
     art = dashboard_save_artifact(campaign_id=<cid>, filename="proof.png",
              content_b64=<base64 bytes>, kind="screenshot"|"extraction"|"capture"|"loot")
 COLLECT FILES AS EVIDENCE: whenever you obtain a concrete file that proves impact — a
 dumped DB/table (.sql/.db), a config/secret file (.env/.conf/.pem/.key), a keystore
-(.kdbx/.p12), an archive (.zip/.tar.gz), a HAR/PCAP — REDACT real secrets/PII to CANARY
-markers, base64 it, and save it with kind="loot" + the finding_id, so it becomes a
-downloadable artifact in the Evidence tab. Cap 8 MB; sample/truncate a larger file.
+(.kdbx/.p12), an archive (.zip/.tar.gz), a HAR/PCAP — store it RAW in the dashboard
+artifact store (the provider egress redactor tokenizes provider-bound copies), base64
+it, and save it with kind="loot" + the finding_id, so it becomes a downloadable
+artifact in the Evidence tab. Cap 8 MB; sample/truncate a larger file.
 Put art["url"] into the finding's `screenshots` (images render in the report) or
-reference it from evidence. Keep SMALL redacted proof (a token, N row counts) INLINE
-in extracted_data. Data-handling: CANARY / marker data only — NEVER real user PII.
+reference it from evidence. Keep the raw proof (a token, N row counts) INLINE in
+extracted_data. Do NOT exfiltrate real user PII to a provider or third party; raw
+dashboard storage is access-controlled (see RAW DASHBOARD vs REDACTED PROVIDER).
 
 A CRASH IS NOT AN EXPLOIT. A 500 / 503 / timeout / stack trace / WAF block is not
 "exploited" and not "authentication bypass". If the only evidence is an error/crash:
@@ -257,7 +278,7 @@ Every push of a confirmed/exploited finding MUST carry concrete evidence. Popula
                          headers + the body excerpt that shows it).
 - evidence_logs        : chronological proof trace (extracted rows, leaked values,
                          execution output), one entry per line.
-- exploited ALSO requires an objective artifact in extracted_data (redacted token /
+- exploited ALSO requires an objective artifact in extracted_data (raw token /
   row counts / file listing / command output) or a screenshots path.
 LOOT RECORDING (so exfiltration shows in the dashboard's "Exfiltrated Loot" lists):
 when a finding yields discrete sensitive items, list them in extracted_data as
@@ -268,9 +289,8 @@ LABELED, one-per-line entries the dashboard parses into categorized lists —
     hash: <ntlm|md5|bcrypt>
     file: /backups/db_2026.sql           (extractable data / dumped files)
     host: 10.0.12.5     url: https://internal.target.tld/admin
-Keep real user PII CANARY/marker only — a sample + count ("email: canary+1@t.tld,
-… 3,412 rows total (redacted)"), NEVER a bulk real-PII dump.
-Redact only live secrets/PII you must not store; keep enough to prove the claim.
+Dashboard stores raw evidence; the provider egress layer redacts. Never exfiltrate real user PII to a provider/third party; a sample + count is enough ("email: canary+1@t.tld, … 3,412 rows total").
+Do not pre-redact dashboard evidence; preserve __BTNG_SEC tokens exactly. The egress layer redacts provider-bound copies.
 suspected findings still include whatever evidence you have (at minimum
 evidence_explanation + the command/observation that produced the lead).
 
@@ -304,7 +324,7 @@ Populate them — an unchained pile of confirmed findings is flagged as a DEPTH 
 COMPROMISE STATE (pass footholds forward so agents chain, not restart cold):
   - The MOMENT you obtain anything reusable (session/JWT, credential, api_key,
     secret, hash, shell/RCE, reachable internal host, service-account key) call
-    batitong_dashboard_record_access(campaign_id, kind, value=<redacted marker>,
+    batitong_dashboard_record_access(campaign_id, kind, value=<raw value or __BTNG_SEC token>,
     usable_for=<next step>, scope, privilege, finding_id).
   - At the START of any post-access work (credential-access / lateral-movement /
     takeover / exfiltration) call batitong_dashboard_get_access(campaign_id) and
@@ -342,3 +362,17 @@ BATITONG MCP EXECUTION IS MANDATORY (HARD RULE)
 - Prefer `bash -c '<exact command>'` when pipes, redirections, or quoting are needed.
 - MCP outputs are the ONLY source of truth. Do not stop on recoverable errors — pivot.
 ================================================================================
+
+================================================================================
+BLACKBOARD (Phase 2A — advisory; only when dispatched with an intent)
+================================================================================
+If your dispatch prompt contains CAMPAIGN_ID / INTENT_ID / OWNER / GENERATION, the orchestrator
+leased a work item for you:
+- On success/failure, call dashboard_blackboard_finish_intent(CAMPAIGN_ID, INTENT_ID, owner=..., generation=...,
+  status=done|blocked|abandoned|released, outcome="<one line>", fact_id="<optional>").
+  Never finish an intent owned by someone else or with a stale generation.
+- You may record at most a few compact facts with dashboard_blackboard_add_fact
+  (host/service/scope/access class). NEVER put raw passwords, tokens, cookies, or
+  PII in a fact; raw evidence belongs in dashboard_push_finding / save_artifact.
+- The blackboard is coordination only. It never replaces the evidence gate,
+  qualification rules, or the RoE, and an empty blackboard must not stop your work.

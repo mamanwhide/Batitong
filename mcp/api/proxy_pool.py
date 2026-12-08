@@ -25,9 +25,11 @@ Adapted from paraKang's concurrent HTTP CONNECT proxy validation (`common_func.p
 """
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import threading
@@ -37,9 +39,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlsplit
 
+# Plane A (LLM/Zen) only supports HTTP CONNECT proxies: Bun 1.3.14 (the runtime
+# embedded in OpenCode 1.18.35) does not speak SOCKS in `fetch`. Keep the
+# allow-list strict so unsupported schemes can never enter the verified pool and
+# fail later at request time.
 _SAFE_PROXY_RE = re.compile(
-    r"^(?:https?|socks5h?)://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{3,300}$"
+    r"^http://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]{3,300}$"
 )
 _HOSTPORT_RE = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})$")
 
@@ -56,11 +63,27 @@ _LOOPBACK_FORWARDERS: Tuple[Tuple[str, str], ...] = (
 
 _TARGET_HOST = "opencode.ai"
 _TARGET_PORT = 443
+_DIRECT_IP_CACHE: Dict[str, Any] = {"ip": None, "at": 0.0}
+_DIRECT_IP_TTL_SECONDS = 600.0
 _QUOTA_COOLDOWN_SECONDS = 3600.0
 _STALL_COOLDOWN_SECONDS = 1800.0
 _MAX_CANDIDATES_TO_PROBE = 180
 _MAX_VERIFIED_POOL = 16
 _VALID_MODES = ("direct_first", "proxy_chain", "off")
+
+# A3: additive schema v2. All v1 top-level fields remain canonical; `policy`
+# adds explicit controls without removing any existing capability.
+_SCHEMA_VERSION = 2
+_SCHEMA_ID = "batitong-proxy/2"
+_DEFAULT_STICKY_TTL_MS = 30 * 60 * 1000
+_MIN_STICKY_TTL_MS = 60 * 1000
+_MAX_STICKY_TTL_MS = 24 * 60 * 60 * 1000
+# Plane A only supports HTTP CONNECT (Bun 1.3.14 has no SOCKS in fetch).
+_ALLOWED_SCHEMES = ("http",)
+# Descriptive provider isolation. `opencode/*` is wired to the local broker;
+# every other provider must stay direct. The matrix is intentionally read-only
+# in A3 (no fake routing knob), but it does not remove any existing capability.
+_PROVIDER_MATRIX = {"opencode/*": "broker", "*": "direct"}
 
 # --- Adaptive re-verification (dead/decayed proxy mitigation) ---------------
 # Free public proxy lists churn fast (an IP verified usable now can die within
@@ -91,6 +114,12 @@ _VERIFY_MODELS_REQ = (
 
 _API_DIR = Path(__file__).resolve().parent
 _SETTINGS_FILE = _API_DIR.parent / "data" / "proxy_settings.json"
+# Written by the Zen broker (data plane) on every cooldown transition. It lets
+# the web-api/dashboard report the SAME health the broker enforces, instead of
+# a second, divergent in-process view.
+_RUNTIME_STATE = _SETTINGS_FILE.parent / "proxy_runtime.json"
+# Written by the broker's active canary (L2 POST+SSE / L3 sustained).
+_CANARY_STATE = _SETTINGS_FILE.parent / "proxy_canary.json"
 # Reactive trigger: `conf/zen-gateway-forwarder.js` (the actual component that
 # observes REAL per-request egress failures — see its own cooldown ladder)
 # touches this sentinel file the moment an entire request's egress ladder
@@ -104,6 +133,56 @@ _REFRESH_SENTINEL = _SETTINGS_FILE.parent / ".proxy_refresh_requested"
 def _utc_iso(ts: Optional[float] = None) -> str:
     dt = datetime.fromtimestamp(time.time() if ts is None else ts, tz=timezone.utc)
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_runtime_cache: Dict[str, Any] = {"mtime": 0.0, "data": {}}
+
+
+def _load_runtime_state() -> Dict[str, Any]:
+    """Read the Zen broker's cooldown snapshot (mtime-cached).
+
+    Missing/corrupt file -> empty dict. Never raises: the dashboard must keep
+    working even if the data plane has not written its state yet.
+    """
+    try:
+        st = _RUNTIME_STATE.stat()
+    except OSError:
+        return {}
+    try:
+        if st.st_mtime == _runtime_cache.get("mtime"):
+            cached = _runtime_cache.get("data")
+            return cached if isinstance(cached, dict) else {}
+        data = json.loads(_RUNTIME_STATE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    _runtime_cache["mtime"] = st.st_mtime
+    _runtime_cache["data"] = data
+    return data
+
+
+_canary_cache: Dict[str, Any] = {"mtime": 0.0, "data": {}}
+
+
+def _load_canary_state() -> Dict[str, Any]:
+    """Read the broker's canary snapshot (mtime-cached). Missing/corrupt -> {}."""
+    try:
+        st = _CANARY_STATE.stat()
+    except OSError:
+        return {}
+    try:
+        if st.st_mtime == _canary_cache.get("mtime"):
+            cached = _canary_cache.get("data")
+            return cached if isinstance(cached, dict) else {}
+        data = json.loads(_CANARY_STATE.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    _canary_cache["mtime"] = st.st_mtime
+    _canary_cache["data"] = data
+    return data
 
 
 def _normalize_proxy_tokens(raw_text: str) -> List[str]:
@@ -128,6 +207,55 @@ def _mask_proxy_url(url: str) -> str:
     return f"{scheme}://***@{hostpart}"
 
 
+def _direct_egress_ip() -> Optional[str]:
+    """Host/bridge egress IP, cached. Used to detect transparent proxies."""
+    now = time.time()
+    cached = _DIRECT_IP_CACHE.get("ip")
+    if cached and now - float(_DIRECT_IP_CACHE.get("at") or 0.0) < _DIRECT_IP_TTL_SECONDS:
+        return str(cached)
+    try:
+        req = urllib.request.Request(
+            "https://api.ipify.org?format=json",
+            headers={"User-Agent": "batitong-plane-a/1"},
+        )
+        # Explicitly bypass environment proxies: this is the DIRECT baseline.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(req, timeout=5.0) as resp:
+            data = json.loads(resp.read(4096).decode("utf-8", "replace"))
+        ip = str(data.get("ip") or "").strip()
+        if ip:
+            _DIRECT_IP_CACHE.update({"ip": ip, "at": now})
+            return ip
+    except Exception:
+        pass
+    return str(cached) if cached else None
+
+
+def _proxy_exit_ip(proxy_url: str) -> Optional[str]:
+    """Best-effort exit-IP attestation through an unauthenticated HTTP proxy.
+
+    A proxy that can reach Zen but does NOT change the observed exit IP is
+    useless for quota mitigation (transparent proxy). Authenticated proxies are
+    skipped here because urllib does not consistently forward proxy userinfo;
+    they are still fully verified by ``_verify_single_http_connect``.
+    """
+    if "@" in proxy_url:
+        return None
+    try:
+        handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+        opener = urllib.request.build_opener(handler)
+        req = urllib.request.Request(
+            "https://api.ipify.org?format=json",
+            headers={"User-Agent": "batitong-plane-a/1"},
+        )
+        with opener.open(req, timeout=6.0) as resp:
+            data = json.loads(resp.read(4096).decode("utf-8", "replace"))
+        ip = str(data.get("ip") or "").strip()
+        return ip or None
+    except Exception:
+        return None
+
+
 class SmartProxyPool:
     """Thread-safe Direct-First + TLS-verified HTTP CONNECT proxy chain & worker."""
 
@@ -137,6 +265,18 @@ class SmartProxyPool:
         self._mode: str = self._default_env_mode()
         self._auto_public_sources: bool = self._default_env_auto_pool()
         self._custom_proxies_raw: str = ""
+        # A3 policy. sticky=None means "inherit env/default"; True/False is an
+        # explicit file-level override. This avoids silently disabling an
+        # operator's BATITONG_ZEN_STICKY=1 env var.
+        self._policy_sticky: Optional[bool] = None
+        # None = inherit BATITONG_ZEN_STICKY_TTL_MS / default (tri-state).
+        self._policy_sticky_ttl_ms: Optional[int] = None
+        # Strict mode: only L2-proven exits are eligible. Default None (off) so
+        # newly added proxies are not blocked before their first canary.
+        self._policy_require_canary: Optional[bool] = None
+        self._policy_extra: Dict[str, Any] = {}
+        self._extra: Dict[str, Any] = {}
+        self._needs_migration: bool = False
         self._verified: List[Dict[str, Any]] = []
         self._cooldown_until: Dict[str, float] = {}
         self._fail_counts: Dict[str, int] = {}
@@ -172,6 +312,43 @@ class SmartProxyPool:
             data = json.loads(self._settings_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return
+            try:
+                raw_version = int(data.get("version") or 1)
+            except (TypeError, ValueError):
+                raw_version = 1
+            self._needs_migration = raw_version < _SCHEMA_VERSION
+            policy = data.get("policy")
+            if isinstance(policy, dict):
+                sticky = policy.get("sticky")
+                if isinstance(sticky, bool):
+                    self._policy_sticky = sticky
+                elif sticky is None:
+                    self._policy_sticky = None
+                ttl = policy.get("sticky_ttl_ms")
+                if isinstance(ttl, (int, float)):
+                    self._policy_sticky_ttl_ms = max(
+                        _MIN_STICKY_TTL_MS, min(_MAX_STICKY_TTL_MS, int(ttl))
+                    )
+                req_canary = policy.get("require_canary")
+                if isinstance(req_canary, bool):
+                    self._policy_require_canary = req_canary
+                elif req_canary is None:
+                    self._policy_require_canary = None
+                known_policy = {
+                    "sticky", "sticky_ttl_ms", "require_canary",
+                    "allowed_schemes", "provider_matrix",
+                }
+                self._policy_extra = {
+                    k: v for k, v in policy.items() if k not in known_policy
+                }
+            known_top = {
+                "version", "mode", "auto_public_sources", "custom_proxies",
+                "verified_proxies", "last_refresh", "last_checked_at",
+                "last_candidate_count", "policy", "meta",
+            }
+            # Preserve operator/future keys so a schema save never silently
+            # drops configuration we do not know about yet.
+            self._extra = {k: v for k, v in data.items() if k not in known_top}
             mode = str(data.get("mode") or "").strip().lower()
             if mode in _VALID_MODES:
                 self._mode = mode
@@ -192,6 +369,8 @@ class SmartProxyPool:
                             "rtt_ms": int(item.get("rtt_ms", 0) or 0),
                             "source": str(item.get("source") or "persisted"),
                             "verified_at": float(item.get("verified_at") or 0.0),
+                            "exit_ip": str(item.get("exit_ip") or "") or None,
+                            "ip_verified": bool(item.get("ip_verified")),
                         })
                 self._verified = clean
             self._last_refresh = float(data.get("last_refresh") or 0.0)
@@ -200,7 +379,11 @@ class SmartProxyPool:
             pass
 
     def _save_persisted_unlocked(self) -> None:
-        payload = {
+        # Additive v2: keep every v1 field canonical so older readers and a
+        # rollback keep working; `policy` and `meta` are the only additions.
+        payload: Dict[str, Any] = dict(self._extra)
+        payload.update({
+            "version": _SCHEMA_VERSION,
             "mode": self._mode,
             "auto_public_sources": self._auto_public_sources,
             "custom_proxies": self._custom_proxies_raw,
@@ -208,9 +391,34 @@ class SmartProxyPool:
             "last_refresh": self._last_refresh,
             "last_checked_at": _utc_iso(self._last_refresh) if self._last_refresh > 0 else None,
             "last_candidate_count": self._last_candidate_count,
-        }
+            "policy": {
+                **self._policy_extra,
+                "sticky": self._policy_sticky,
+                "sticky_ttl_ms": self._policy_sticky_ttl_ms,
+                "require_canary": self._policy_require_canary,
+                "allowed_schemes": list(_ALLOWED_SCHEMES),
+                "provider_matrix": dict(_PROVIDER_MATRIX),
+            },
+            "meta": {
+                "schema": _SCHEMA_ID,
+                "plane": "llm",
+                "updated_at": _utc_iso(),
+            },
+        })
         try:
             self._settings_path.parent.mkdir(parents=True, exist_ok=True)
+            # One-time rollback aid: preserve the pre-v2 file before the first
+            # migration write. Never overwrite an existing backup.
+            if self._needs_migration and self._settings_path.is_file():
+                backup = self._settings_path.with_name(
+                    self._settings_path.name + ".v1.bak"
+                )
+                if not backup.exists():
+                    try:
+                        shutil.copy2(self._settings_path, backup)
+                        os.chmod(backup, 0o600)
+                    except OSError:
+                        pass
             tmp = self._settings_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             try:
@@ -218,6 +426,7 @@ class SmartProxyPool:
             except OSError:
                 pass
             tmp.replace(self._settings_path)
+            self._needs_migration = False
         except OSError:
             pass
 
@@ -226,6 +435,9 @@ class SmartProxyPool:
         mode: Optional[str] = None,
         auto_public_sources: Optional[bool] = None,
         custom_proxies: Optional[str] = None,
+        sticky: Optional[bool] = None,
+        sticky_ttl_ms: Optional[int] = None,
+        require_canary: Optional[bool] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             if mode is not None:
@@ -237,6 +449,20 @@ class SmartProxyPool:
                 self._auto_public_sources = bool(auto_public_sources)
             if custom_proxies is not None:
                 self._custom_proxies_raw = str(custom_proxies)[:32000]
+            # None = leave unchanged (so an omitted form field never silently
+            # disables an operator's env-level sticky setting).
+            if sticky is not None:
+                self._policy_sticky = bool(sticky)
+            if sticky_ttl_ms is not None:
+                try:
+                    ttl = int(sticky_ttl_ms)
+                except (TypeError, ValueError):
+                    raise ValueError("sticky_ttl_ms must be an integer") from None
+                self._policy_sticky_ttl_ms = max(
+                    _MIN_STICKY_TTL_MS, min(_MAX_STICKY_TTL_MS, ttl)
+                )
+            if require_canary is not None:
+                self._policy_require_canary = bool(require_canary)
             self._save_persisted_unlocked()
         return self.snapshot()
 
@@ -306,28 +532,26 @@ class SmartProxyPool:
 
     @staticmethod
     def _verify_single_http_connect(proxy_url: str, source: str) -> Optional[Dict[str, Any]]:
-        """Three-stage check: HTTP CONNECT + X.509 cert match + HTTP 200 /zen/v1/models JSON."""
+        """Three-stage check: HTTP CONNECT + X.509 cert match + HTTP 200 /zen/v1/models JSON.
+
+        Only ``http://`` proxies are eligible for Plane A. Authenticated proxies
+        are probed with ``Proxy-Authorization`` instead of being blindly marked
+        verified (the old behaviour let dead/unsupported exits into the pool).
+        """
         if not proxy_url.startswith("http://"):
-            return {
-                "url": proxy_url,
-                "rtt_ms": 0,
-                "source": source,
-                "verified_at": time.time(),
-            }
-        hp = proxy_url[len("http://"):].split("/", 1)[0]
-        if "@" in hp or ":" not in hp:
-            # Authenticated operator HTTP proxy: preserve credentials without unauth probe.
-            return {
-                "url": proxy_url,
-                "rtt_ms": 0,
-                "source": source,
-                "verified_at": time.time(),
-            }
-        host, port_s = hp.rsplit(":", 1)
+            return None
+        parts = urlsplit(proxy_url)
+        host = parts.hostname
         try:
-            port = int(port_s)
+            port = parts.port
         except ValueError:
             return None
+        if not host or not port:
+            return None
+        proxy_auth: Optional[str] = None
+        if parts.username is not None:
+            creds = f"{unquote(parts.username)}:{unquote(parts.password or '')}"
+            proxy_auth = base64.b64encode(creds.encode("utf-8")).decode("ascii")
 
         ctx = ssl.create_default_context()
         t0 = time.monotonic()
@@ -336,10 +560,16 @@ class SmartProxyPool:
         try:
             sock = socket.create_connection((host, port), timeout=3.5)
             sock.settimeout(4.5)
+            auth_line = (
+                f"Proxy-Authorization: Basic {proxy_auth}\r\n"
+                if proxy_auth
+                else ""
+            )
             connect_req = (
                 f"CONNECT {_TARGET_HOST}:{_TARGET_PORT} HTTP/1.1\r\n"
                 f"Host: {_TARGET_HOST}:{_TARGET_PORT}\r\n"
-                f"Proxy-Connection: keep-alive\r\n\r\n"
+                f"Proxy-Connection: keep-alive\r\n"
+                f"{auth_line}\r\n"
             ).encode("ascii")
             sock.sendall(connect_req)
             banner = b""
@@ -412,12 +642,14 @@ class SmartProxyPool:
             tasks: List[Tuple[str, str]] = []
             seen: set[str] = set()
 
-            # 1) Local dual-stack loopback forwarders (when running on same network ns)
-            for lb_url, lb_src in _LOOPBACK_FORWARDERS:
-                if lb_url not in seen:
-                    seen.add(lb_url)
-                    tasks.append((lb_url, lb_src))
-
+            # 1) Local dual-stack loopback forwarders are intentionally NOT
+            #    probed here: they listen in the `opencode` host-network
+            #    namespace, while this worker runs in the `web-api` bridge
+            #    namespace, so 127.0.0.1 would test the wrong process and every
+            #    candidate would fail with ECONNREFUSED. A broker-side checker
+            #    (Plane A phase A1) will own this verification from the correct
+            #    namespace; direct egress itself is handled natively by Bun.
+            #
             # 2) Operator explicit/custom proxies
             for u in explicit:
                 if u not in seen:
@@ -455,6 +687,24 @@ class SmartProxyPool:
 
             verified.sort(key=_rank)
             verified = verified[:_MAX_VERIFIED_POOL]
+
+            # Stage D: exit-IP attestation. A proxy that can reach Zen but
+            # still leaves from the host address is a transparent proxy and
+            # cannot mitigate an IP-level quota. Best-effort: if attestation
+            # itself fails (e.g. ipify blocked by the exit), keep the proxy
+            # with ip_verified=false rather than dropping a possibly-good exit.
+            direct_ip = _direct_egress_ip()
+            if verified and direct_ip:
+                def _attest(item: Dict[str, Any]) -> Dict[str, Any]:
+                    ip = _proxy_exit_ip(item["url"])
+                    item["exit_ip"] = ip
+                    item["ip_verified"] = bool(ip)
+                    item["transparent"] = bool(ip and ip == direct_ip)
+                    return item
+
+                with ThreadPoolExecutor(max_workers=min(8, len(verified))) as apool:
+                    verified = list(apool.map(_attest, verified))
+                verified = [item for item in verified if not item.get("transparent")]
 
             with self._lock:
                 self._verified = verified
@@ -510,12 +760,22 @@ class SmartProxyPool:
         sentinel_hit = self.consume_refresh_sentinel()
         with self._lock:
             mode = self._mode
-            has_sources = bool(self._auto_public_sources) or bool(self.configured_explicit_proxies())
+            auto_pub = self._auto_public_sources
+            custom_raw = self._custom_proxies_raw
             now = time.time()
             since_last = now - self._last_refresh if self._last_refresh > 0 else float("inf")
             healthy = sum(1 for e in self._verified if self._is_healthy(e["url"], now))
             already_refreshing = self._refreshing
             debounced = since_last < _REFRESH_MIN_GAP_SECONDS
+        # Compute source presence WITHOUT re-acquiring the non-reentrant lock.
+        # The previous `configured_explicit_proxies()` call inside the block
+        # deadlocked the watchdog (and the FastAPI event loop) whenever public
+        # sources were disabled.
+        has_sources = (
+            bool(auto_pub)
+            or bool(_normalize_proxy_tokens(custom_raw))
+            or bool(self.env_explicit_proxies())
+        )
 
         if mode == "off" or not has_sources or already_refreshing:
             return False
@@ -582,26 +842,179 @@ class SmartProxyPool:
                 return healthy[0]
             return None
 
+    def _effective_sticky(self) -> "tuple[bool, str]":
+        """Resolve tri-state sticky: explicit file value > env > default."""
+        if isinstance(self._policy_sticky, bool):
+            return self._policy_sticky, "file"
+        env = os.getenv("BATITONG_ZEN_STICKY")
+        if env is not None:
+            return env.strip() == "1", "env"
+        return False, "default"
+
+    def _effective_sticky_ttl(self) -> "tuple[int, str]":
+        if isinstance(self._policy_sticky_ttl_ms, int):
+            return self._policy_sticky_ttl_ms, "file"
+        env = os.getenv("BATITONG_ZEN_STICKY_TTL_MS")
+        if env:
+            try:
+                return max(
+                    _MIN_STICKY_TTL_MS, min(_MAX_STICKY_TTL_MS, int(env))
+                ), "env"
+            except (TypeError, ValueError):
+                pass
+        return _DEFAULT_STICKY_TTL_MS, "default"
+
+    def _effective_require_canary(self) -> "tuple[bool, str]":
+        if isinstance(self._policy_require_canary, bool):
+            return self._policy_require_canary, "file"
+        env = os.getenv("BATITONG_ZEN_REQUIRE_CANARY")
+        if env is not None:
+            return env.strip() == "1", "env"
+        return False, "default"
+
     def snapshot(self) -> Dict[str, Any]:
-        """Structured state for `GET /api/v1/settings/proxies`."""
+        """Structured state for `GET /api/v1/settings/proxies`.
+
+        Health is the INTERSECTION of this process's bookkeeping and the live
+        cooldown snapshot written by the Zen broker. Without the overlay the
+        dashboard could show ``direct_healthy=true`` while the data plane had
+        already parked DIRECT for an hour.
+        """
         now = time.time()
+        now_ms = now * 1000.0
+        runtime = _load_runtime_state()
+        try:
+            rt_updated_ms = float(runtime.get("updated_at") or 0)
+        except (TypeError, ValueError):
+            rt_updated_ms = 0.0
+        try:
+            account_until_ms = float(runtime.get("account_cooldown_until") or 0)
+        except (TypeError, ValueError):
+            account_until_ms = 0.0
+        rt_age_s = (
+            int(round(now - rt_updated_ms / 1000.0)) if rt_updated_ms > 0 else None
+        )
+        # A fresh broker writes an empty snapshot on startup. Ignore anything
+        # older than 2h: the longest possible cooldown is 1h.
+        rt_fresh = (
+            rt_updated_ms > 0 and (now_ms - rt_updated_ms) <= 2 * 3600 * 1000
+        )
+        rt_cooldowns = (
+            runtime.get("cooldowns")
+            if rt_fresh and isinstance(runtime.get("cooldowns"), dict)
+            else {}
+        )
+        account_cd = (
+            max(0, int(round((account_until_ms - now_ms) / 1000.0)))
+            if rt_fresh and account_until_ms > 0
+            else 0
+        )
+
+        canary = _load_canary_state()
+        try:
+            canary_updated_ms = float(canary.get("updated_at") or 0)
+        except (TypeError, ValueError):
+            canary_updated_ms = 0.0
+        try:
+            canary_last_cycle_ms = float(canary.get("last_cycle_at") or 0)
+        except (TypeError, ValueError):
+            canary_last_cycle_ms = 0.0
+        canary_age_s = (
+            int(round(now - canary_updated_ms / 1000.0))
+            if canary_updated_ms > 0
+            else None
+        )
+        canary_fresh = (
+            canary_updated_ms > 0
+            and (now_ms - canary_updated_ms) <= 2 * 3600 * 1000
+        )
+        canary_proxies = (
+            canary.get("proxies")
+            if canary_fresh and isinstance(canary.get("proxies"), dict)
+            else {}
+        )
+
+        def _canary_fields(url: str) -> Dict[str, Any]:
+            raw = canary_proxies.get(url)
+            entry = raw if isinstance(raw, dict) else {}
+            try:
+                until_ms = float(entry.get("quarantined_until") or 0)
+            except (TypeError, ValueError):
+                until_ms = 0.0
+            try:
+                checked_ms = float(entry.get("last_checked_at") or 0)
+            except (TypeError, ValueError):
+                checked_ms = 0.0
+            quarantined = until_ms > now_ms
+            status = "unchecked"
+            if checked_ms > 0:
+                if quarantined or entry.get("l2_ok") is False:
+                    status = "failed"
+                elif entry.get("l2_ok") is True:
+                    status = "degraded" if entry.get("l3_ok") is False else "ok"
+            return {
+                "canary_ok": entry.get("l2_ok"),
+                "canary_l3_ok": entry.get("l3_ok"),
+                "canary_status": status,
+                "canary_ttfb_ms": entry.get("ttfb_ms"),
+                "canary_score": entry.get("score"),
+                "canary_checked_at": (
+                    _utc_iso(checked_ms / 1000.0) if checked_ms > 0 else None
+                ),
+                "canary_quarantined": quarantined,
+                "canary_quarantine_remaining_s": (
+                    max(0, int(round((until_ms - now_ms) / 1000.0)))
+                    if quarantined
+                    else 0
+                ),
+            }
+
+        def _runtime_remaining(key: str) -> int:
+            try:
+                until = float(rt_cooldowns.get(key) or 0)
+            except (TypeError, ValueError):
+                return 0
+            return max(0, int(round((until - now_ms) / 1000.0)))
+
+        sticky_effective, sticky_source = self._effective_sticky()
+        sticky_ttl_ms, sticky_ttl_source = self._effective_sticky_ttl()
+        require_canary, require_canary_source = self._effective_require_canary()
+
         with self._lock:
-            entries = [
-                {
-                    "id": idx,
-                    "url": _mask_proxy_url(e["url"]),
-                    "rtt_ms": e["rtt_ms"],
-                    "source": e["source"],
-                    "healthy": self._is_healthy(e["url"], now),
-                    "cooldown_remaining_s": max(
-                        0, int(round(self._cooldown_until.get(e["url"], 0.0) - now))
-                    ),
-                    "failures": self._fail_counts.get(e["url"], 0),
-                    "verified_at": _utc_iso(e["verified_at"]) if e.get("verified_at") else None,
-                }
-                for idx, e in enumerate(self._verified)
-            ]
-            direct_cd = max(0, int(round(self._cooldown_until.get("DIRECT", 0.0) - now)))
+            entries = []
+            for idx, e in enumerate(self._verified):
+                wapi_cd = max(
+                    0, int(round(self._cooldown_until.get(e["url"], 0.0) - now))
+                )
+                rt_cd = _runtime_remaining(e["url"])
+                canary_fields = _canary_fields(e["url"])
+                entries.append(
+                    {
+                        "id": idx,
+                        "url": _mask_proxy_url(e["url"]),
+                        "rtt_ms": e["rtt_ms"],
+                        "source": e["source"],
+                        # "healthy" means routable: not cooled down AND not a
+                        # recorded canary failure (re-admitted only by a fresh
+                        # successful canary, matching the data-plane rule).
+                        "healthy": (
+                            wapi_cd == 0
+                            and rt_cd == 0
+                            and canary_fields.get("canary_ok") is not False
+                        ),
+                        "cooldown_remaining_s": max(wapi_cd, rt_cd),
+                        "runtime_cooldown_remaining_s": rt_cd,
+                        "failures": self._fail_counts.get(e["url"], 0),
+                        "verified_at": _utc_iso(e["verified_at"]) if e.get("verified_at") else None,
+                        "exit_ip": e.get("exit_ip"),
+                        "ip_verified": bool(e.get("ip_verified")),
+                        **canary_fields,
+                    }
+                )
+            wapi_direct_cd = max(
+                0, int(round(self._cooldown_until.get("DIRECT", 0.0) - now))
+            )
+            direct_cd = max(wapi_direct_cd, _runtime_remaining("DIRECT"))
             last_ref = self._last_refresh
             refreshing = self._refreshing
             checked = self._checked_progress
@@ -613,12 +1026,43 @@ class SmartProxyPool:
 
         return {
             "mode": mode,
+            "version": _SCHEMA_VERSION,
+            "schema": _SCHEMA_ID,
+            "policy": {
+                "sticky": self._policy_sticky,
+                "sticky_effective": sticky_effective,
+                "sticky_source": sticky_source,
+                "sticky_ttl_ms": sticky_ttl_ms,
+                "sticky_ttl_source": sticky_ttl_source,
+                "require_canary": self._policy_require_canary,
+                "require_canary_effective": require_canary,
+                "require_canary_source": require_canary_source,
+                "allowed_schemes": list(_ALLOWED_SCHEMES),
+                "provider_matrix": dict(_PROVIDER_MATRIX),
+            },
             "strategy": "direct-first-tls-verified-connect",
             "auto_public_sources": auto_pub,
             "custom_proxies": custom_raw,
             "custom_count": len(_normalize_proxy_tokens(custom_raw)),
             "direct_healthy": direct_cd == 0,
             "direct_cooldown_remaining_s": direct_cd,
+            "runtime_state_age_s": rt_age_s,
+            "account_cooldown_remaining_s": account_cd,
+            "canary_age_s": canary_age_s,
+            "canary_last_cycle_at": (
+                _utc_iso(canary_last_cycle_ms / 1000.0)
+                if canary_fresh and canary_last_cycle_ms > 0
+                else None
+            ),
+            "canary_last_trigger": canary.get("last_trigger") if canary_fresh else None,
+            "canary_checked_count": sum(
+                1 for e in entries if e.get("canary_checked_at")
+            ),
+            "canary_healthy_count": sum(
+                1
+                for e in entries
+                if e.get("canary_ok") and not e.get("canary_quarantined")
+            ),
             "refreshing": refreshing,
             "checked_progress": checked,
             "total_candidates": total_cand,

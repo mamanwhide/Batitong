@@ -6,7 +6,7 @@ from src.models.common import ToolOutput, ExecutionResult
 
 class GenericExecutor:
     """
-    Generic command executor for running any tool in the Darkmoon toolbox.
+    Generic command executor for running any tool in the Batitong toolbox.
     Provides validation, sanitization, and safe execution of arbitrary commands.
     """
 

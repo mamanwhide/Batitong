@@ -10,6 +10,8 @@ import {
   type McpIntegrationStatusServer,
   type AgentInfo,
   type ProxyRoutingMode,
+  type ProxySettingsInput,
+  type VerifiedProxyEntry,
 } from "@/api/system";
 import { useCapabilityCatalog } from "@/hooks/useCapabilities";
 import { useSettings, DEFAULT_API_BASE } from "@/store/settings";
@@ -977,43 +979,79 @@ const PROXY_MODE_OPTIONS: { value: ProxyRoutingMode; label: string; hint: string
   },
 ];
 
+function canaryMeta(p: VerifiedProxyEntry): { label: string; color: string } {
+  const status = p.canary_status ?? "unchecked";
+  if (status === "ok") return { label: "CANARY OK", color: "var(--green)" };
+  if (status === "degraded") return { label: "L2 OK / L3 FAIL", color: "var(--amber)" };
+  if (status === "failed") return { label: "CANARY FAIL", color: "var(--red)" };
+  return { label: "UNCHECKED", color: "var(--text-muted)" };
+}
+
 function ProxyChainPanel() {
   const pushNote = useNotifications((s) => s.push);
+  const [canaryPoll, setCanaryPoll] = useState(false);
   const { data, isLoading, isFetching, refetch } = useQuery({
     queryKey: ["proxy-settings"],
     queryFn: proxySettingsApi.get,
-    refetchInterval: (q) => (q.state.data?.refreshing ? 1_500 : false),
+    refetchInterval: (q) =>
+      q.state.data?.refreshing || canaryPoll ? 2_500 : false,
     refetchOnWindowFocus: false,
   });
 
   const [mode, setMode] = useState<ProxyRoutingMode>("direct_first");
   const [autoPublic, setAutoPublic] = useState(true);
   const [customDraft, setCustomDraft] = useState("");
+  const [sticky, setSticky] = useState(false);
+  const [requireCanary, setRequireCanary] = useState(false);
+  const [stickyTtlMin, setStickyTtlMin] = useState(30);
   const [dirty, setDirty] = useState(false);
+  // Policy fields are only sent when the operator actually touched them. This
+  // preserves tri-state env inheritance when they only change, say, the mode.
+  const [policyDirty, setPolicyDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [triggering, setTriggering] = useState(false);
+  const [canaryBusy, setCanaryBusy] = useState(false);
 
   useEffect(() => {
     if (!data || dirty) return;
     setMode(data.mode);
     setAutoPublic(data.auto_public_sources);
     setCustomDraft(data.custom_proxies ?? "");
+    setSticky(Boolean(data.policy?.sticky_effective));
+    setRequireCanary(Boolean(data.policy?.require_canary_effective));
+    setStickyTtlMin(
+      Math.max(1, Math.round((data.policy?.sticky_ttl_ms ?? 1_800_000) / 60_000)),
+    );
+    setPolicyDirty(false);
   }, [data, dirty]);
+
+  // Single place for the payload so Save/Refresh never drift. Policy fields are
+  // omitted unless explicitly edited, leaving env/default inheritance intact.
+  async function persistDraft() {
+    const payload: ProxySettingsInput = {
+      mode,
+      auto_public_sources: autoPublic,
+      custom_proxies: customDraft,
+    };
+    if (policyDirty) {
+      payload.sticky = sticky;
+      payload.sticky_ttl_ms = Math.max(1, Math.round(stickyTtlMin)) * 60_000;
+      payload.require_canary = requireCanary;
+    }
+    await proxySettingsApi.save(payload);
+    setDirty(false);
+    setPolicyDirty(false);
+  }
 
   async function saveConfig() {
     setSaving(true);
     try {
-      await proxySettingsApi.save({
-        mode,
-        auto_public_sources: autoPublic,
-        custom_proxies: customDraft,
-      });
-      setDirty(false);
+      await persistDraft();
       await refetch();
       pushNote({
         kind: "success",
         title: "Proxy chain saved",
-        message: "Click Refresh Pool to verify usable proxies for campaigns.",
+        message: "Policy saved. Refresh Pool verifies L1; Test Canary verifies L2/L3.",
       });
     } catch (e) {
       pushNote({
@@ -1029,14 +1067,7 @@ function ProxyChainPanel() {
   async function runRefreshWorker() {
     setTriggering(true);
     try {
-      if (dirty) {
-        await proxySettingsApi.save({
-          mode,
-          auto_public_sources: autoPublic,
-          custom_proxies: customDraft,
-        });
-        setDirty(false);
-      }
+      if (dirty) await persistDraft();
       await proxySettingsApi.refresh(false);
       await refetch();
       pushNote({
@@ -1052,6 +1083,36 @@ function ProxyChainPanel() {
       });
     } finally {
       setTriggering(false);
+    }
+  }
+
+  async function runCanary() {
+    setCanaryBusy(true);
+    setCanaryPoll(true);
+    try {
+      if (dirty) await persistDraft();
+      await proxySettingsApi.canary();
+      pushNote({
+        kind: "info",
+        title: "Active canary requested",
+        message:
+          "Broker is running L2 POST+SSE (and L3 when due). Status refreshes automatically.",
+      });
+      window.setTimeout(() => void refetch(), 4_000);
+      window.setTimeout(() => void refetch(), 15_000);
+      window.setTimeout(() => {
+        setCanaryPoll(false);
+        void refetch();
+      }, 60_000);
+    } catch (e) {
+      setCanaryPoll(false);
+      pushNote({
+        kind: "error",
+        title: "Canary request failed",
+        message: e instanceof Error ? e.message : "Could not request canary.",
+      });
+    } finally {
+      setCanaryBusy(false);
     }
   }
 
@@ -1092,7 +1153,21 @@ function ProxyChainPanel() {
               <Badge
                 color={(data?.healthy_proxy_count ?? 0) > 0 ? "var(--cyan)" : "var(--text-muted)"}
               >
-                {data?.healthy_proxy_count ?? 0}/{data?.verified_count ?? 0} USABLE PROXIES
+                {data?.healthy_proxy_count ?? 0}/{data?.verified_count ?? 0} ROUTABLE PROXIES
+              </Badge>
+              <Badge
+                color={(data?.canary_healthy_count ?? 0) > 0 ? "var(--green)" : "var(--text-muted)"}
+                dot
+              >
+                CANARY {data?.canary_healthy_count ?? 0}/{data?.canary_checked_count ?? 0} PASS
+              </Badge>
+              {(data?.account_cooldown_remaining_s ?? 0) > 0 && (
+                <Badge color="var(--red)" dot>
+                  ACCOUNT COOLDOWN {data?.account_cooldown_remaining_s}s
+                </Badge>
+              )}
+              <Badge color="var(--text-muted)">
+                SCHEMA {data?.schema ?? "v?"}
               </Badge>
               <span className="font-mono text-[10px] uppercase tracking-widest text-text-muted">
                 Scoped to opencode only · Toolbox isolated
@@ -1102,6 +1177,9 @@ function ProxyChainPanel() {
               {data?.last_checked_at
                 ? `Last checked ${formatRelative(data.last_checked_at)}`
                 : "Not checked yet — click Refresh Pool"}
+              {data?.canary_last_cycle_at
+                ? ` · canary ${formatRelative(data.canary_last_cycle_at)}`
+                : " · canary never"}
               {isFetching && !refreshing ? " · syncing" : ""}
             </span>
           </div>
@@ -1125,6 +1203,36 @@ function ProxyChainPanel() {
               </div>
             </div>
           )}
+
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px] uppercase tracking-widest text-text-muted">
+            <span>
+              canary last{" "}
+              {data?.canary_last_cycle_at
+                ? formatRelative(data.canary_last_cycle_at)
+                : "never"}{" "}
+              ({data?.canary_last_trigger ?? "—"})
+            </span>
+            <span>canary age {data?.canary_age_s ?? "—"}s</span>
+            <span>runtime {data?.runtime_state_age_s ?? "—"}s</span>
+            <span>
+              sticky {data?.policy?.sticky_effective ? "on" : "off"} (
+              {data?.policy?.sticky_source ?? "default"})
+            </span>
+            <span>
+              require canary{" "}
+              {data?.policy?.require_canary_effective ? "on" : "off"}
+            </span>
+          </div>
+
+          {data &&
+            (data.verified_count ?? 0) > 0 &&
+            (data.canary_healthy_count ?? 0) === 0 && (
+              <p className="rounded border border-amber/30 bg-amber/5 p-2 text-xs text-amber">
+                No verified exit has passed the L2 canary yet. In strict mode,
+                routing falls back to DIRECT. Add a dedicated proxy and run Test
+                Canary.
+              </p>
+            )}
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <div className="space-y-3">
@@ -1160,6 +1268,52 @@ function ProxyChainPanel() {
                 label="Include public HTTP CONNECT feeds"
                 description="Harvest and strictly TLS-verify public HTTP CONNECT candidates on Refresh (MITM & Cloudflare-blocked exits rejected)."
               />
+
+              <Switch
+                id="proxy-sticky"
+                checked={sticky}
+                onChange={(val) => {
+                  setSticky(val);
+                  setDirty(true);
+                  setPolicyDirty(true);
+                }}
+                label="Sticky per campaign"
+                description="Keep one verified exit for a campaign. Off = rotate per request. Saving the form writes an explicit file policy that overrides env."
+              />
+
+              <Switch
+                id="proxy-require-canary"
+                checked={requireCanary}
+                onChange={(val) => {
+                  setRequireCanary(val);
+                  setDirty(true);
+                  setPolicyDirty(true);
+                }}
+                label="Require active canary (strict)"
+                description="Only exits that passed the L2 POST+SSE canary are eligible. Off keeps newly added proxies eligible until their first canary."
+              />
+
+              <div>
+                <label htmlFor="proxy-sticky-ttl" className="hud-label mb-1.5 block">
+                  Sticky TTL (minutes)
+                </label>
+                <input
+                  id="proxy-sticky-ttl"
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={stickyTtlMin}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setStickyTtlMin(
+                      Number.isFinite(next) && next > 0 ? next : 1,
+                    );
+                    setDirty(true);
+                    setPolicyDirty(true);
+                  }}
+                  className="h-10 w-full rounded-lg border border-border bg-bg px-3 font-mono text-xs text-text-primary focus:border-cyan focus:outline-none"
+                />
+              </div>
             </div>
 
             <div>
@@ -1180,6 +1334,12 @@ function ProxyChainPanel() {
               />
               <p className="mt-1 text-[11px] text-text-muted">
                 Custom proxies are prioritized ahead of public pool exits once verified.
+              </p>
+              <p className="mt-2 text-[11px] text-text-muted">
+                Policy:{" "}
+                <span className="font-mono">HTTP CONNECT only</span> · provider
+                matrix: <span className="font-mono">opencode/* → broker</span>,{" "}
+                <span className="font-mono">* → direct</span>.
               </p>
             </div>
           </div>
@@ -1203,7 +1363,27 @@ function ProxyChainPanel() {
               <RefreshCw className={cn("h-3.5 w-3.5", refreshing && "animate-spin")} />
               {refreshing ? "Worker Running…" : "Save & Check Usable Proxies"}
             </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={runCanary}
+              disabled={canaryBusy || canaryPoll}
+            >
+              <Activity
+                className={cn(
+                  "h-3.5 w-3.5",
+                  (canaryBusy || canaryPoll) && "animate-pulse",
+                )}
+              />
+              {canaryBusy || canaryPoll ? "Canary Running…" : "Test Canary"}
+            </Button>
           </div>
+
+          <p className="text-[11px] text-text-muted">
+            Test flow: <span className="font-mono">Refresh Pool</span> (L1) →{" "}
+            <span className="font-mono">Test Canary</span> (L2/L3) → launch a campaign.
+            Strict mode only uses L2-proven exits.
+          </p>
 
           {data?.last_error && (
             <p className="font-mono text-xs text-red">Worker error: {data.last_error}</p>
@@ -1213,37 +1393,66 @@ function ProxyChainPanel() {
 
           <div className="space-y-2">
             <span className="hud-label">
-              Active Usable Proxy List ({data?.proxies.length ?? 0})
+              Verified Proxy Pool ({data?.proxies.length ?? 0})
             </span>
             {!data?.proxies.length ? (
               <p className="text-xs text-text-muted">
                 No verified usable proxies cached yet. Click{" "}
                 <span className="font-mono text-text-primary">Refresh Pool</span> to run
-                the verification worker and populate usable exits for campaigns.
+                the L1 verification worker, then{" "}
+                <span className="font-mono text-text-primary">Test Canary</span> for
+                L2/L3.
               </p>
             ) : (
               <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-                {data.proxies.map((p) => (
-                  <div
-                    key={`${p.id}-${p.url}`}
-                    className="flex items-center justify-between gap-2 rounded border border-border bg-surface-alt px-3 py-2"
-                  >
-                    <div className="min-w-0">
-                      <p className="truncate font-mono text-xs text-text-primary">
-                        {p.url}
-                      </p>
-                      <p className="font-mono text-[10px] uppercase tracking-widest text-text-muted">
-                        {p.source} · {p.rtt_ms > 0 ? `${p.rtt_ms} ms` : "operator"}
-                      </p>
-                    </div>
-                    <Badge
-                      color={p.healthy ? "var(--green)" : "var(--amber)"}
-                      dot
+                {data.proxies.map((p) => {
+                  const cm = canaryMeta(p);
+                  return (
+                    <div
+                      key={`${p.id}-${p.url}`}
+                      className="flex items-start justify-between gap-2 rounded border border-border bg-surface-alt px-3 py-2"
                     >
-                      {p.healthy ? "USABLE" : `COOLDOWN ${p.cooldown_remaining_s}s`}
-                    </Badge>
-                  </div>
-                ))}
+                      <div className="min-w-0 space-y-1">
+                        <p className="truncate font-mono text-xs text-text-primary">
+                          {p.url}
+                        </p>
+                        <p className="font-mono text-[10px] uppercase tracking-widest text-text-muted">
+                          {p.source} ·{" "}
+                          {p.rtt_ms > 0 ? `${p.rtt_ms} ms` : "operator"}
+                          {p.exit_ip ? ` · exit ${p.exit_ip}` : ""}
+                          {typeof p.canary_ttfb_ms === "number"
+                            ? ` · ttfb ${p.canary_ttfb_ms} ms`
+                            : ""}
+                          {typeof p.canary_score === "number"
+                            ? ` · score ${p.canary_score}`
+                            : ""}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <Badge color={cm.color} dot>
+                            {cm.label}
+                          </Badge>
+                          {p.canary_quarantined && (
+                            <Badge color="var(--red)">
+                              QUARANTINE {p.canary_quarantine_remaining_s ?? 0}s
+                            </Badge>
+                          )}
+                          {p.ip_verified === false && (
+                            <Badge color="var(--amber)">IP UNVERIFIED</Badge>
+                          )}
+                        </div>
+                      </div>
+                      <Badge
+                        className="shrink-0"
+                        color={p.healthy ? "var(--green)" : "var(--amber)"}
+                        dot
+                      >
+                        {p.healthy
+                          ? "ROUTABLE"
+                          : `COOLDOWN ${p.cooldown_remaining_s}s`}
+                      </Badge>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

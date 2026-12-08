@@ -52,17 +52,25 @@ PRELAUNCH_CMD='
 python3 - <<'\''PY'\'' 2>/dev/null || true
 import os, re, socket, subprocess
 
+def _usable_ns(ns):
+    # On host networking 127.0.0.53/54 are systemd-resolved (valid and often
+    # the ONLY working DNS when public :53 is blocked). 127.0.0.11 is Docker
+    # internal and must not be carried into the host-net container.
+    # Keep this Python block free of single quotes: it is embedded in a
+    # single-quoted shell string.
+    return ns in ("127.0.0.53", "127.0.0.54") or not ns.startswith("127.")
+
 cands = []
 for tok in (os.environ.get("BATITONG_HOST_DNS") or "").split(","):
     tok = tok.strip()
-    if tok and tok not in cands:
+    if tok and _usable_ns(tok) and tok not in cands:
         cands.append(tok)
 
 for path in ("/run/host-resolv.conf", "/etc/resolv.conf", "/opt/batitong/opencode-resolv.conf"):
     try:
         for ln in open(path, encoding="utf-8", errors="ignore"):
             m = re.match(r"^\s*nameserver\s+((?:\d{1,3}\.){3}\d{1,3})\s*$", ln)
-            if m and not m.group(1).startswith("127.") and m.group(1) not in cands:
+            if m and _usable_ns(m.group(1)) and m.group(1) not in cands:
                 cands.append(m.group(1))
     except OSError:
         pass
@@ -121,8 +129,11 @@ if [[ "${1:-}" == "--log" ]]; then
 
   SESSION_ID="$2"
 
+  # The exported session is a USER-facing artifact: restore provider-redaction
+  # tokens here (the vault is loopback-only) so the operator sees the real tool
+  # call/evidence values. Provider egress itself remains tokenized.
   exec "${DC[@]}" exec "${TTY_FLAGS[@]}" "$SERVICE" \
-    bash -lc 'exec "$1" export "$2"' bash "$APP_BIN" "$SESSION_ID"
+    bash -lc 'set -o pipefail; "$1" export "$2" | PYTHONPATH=/opt/batitong/mcp/server /opt/batitong/mcp/server/.venv/bin/python -c "import sys; from api.redaction import detokenize_text; sys.stdout.write(detokenize_text(sys.stdin.read()))"' bash "$APP_BIN" "$SESSION_ID"
 fi
 
 # ------------------------------------------------------------

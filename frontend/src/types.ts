@@ -90,11 +90,24 @@ export interface CoverageDepthGap {
   cve?: string;
 }
 
+export interface CoverageFindingGap {
+  title?: string;
+  severity?: string;
+  category?: string;
+  endpoint?: string;
+  prior_status?: string;
+  current_status?: string;
+  recipe_replayed?: boolean;
+  missing_recipe?: string;
+  prior_campaigns?: string[];
+}
+
 export interface CampaignCoverage {
   planes_discovered?: string[];
   planes_examined?: string[];
   breadth_gaps?: string[];
   memory_breadth_gaps?: string[];
+  memory_finding_gaps?: CoverageFindingGap[];
   depth_gaps?: CoverageDepthGap[];
   chain_gaps?: CoverageDepthGap[];
   exploitation_gaps?: CoverageDepthGap[];

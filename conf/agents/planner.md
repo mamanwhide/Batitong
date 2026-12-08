@@ -87,8 +87,11 @@ CROSS-RUN MEMORY SEED (breadth guarantee — bind these)
   like Drupal). Mark such planes `source=memory` and priority>=medium.
 - prior_intel.version_conflicts (a technology with different versions across runs) => add
   a BLIND SPOT: 're-fingerprint <tech> live before quoting a version' (anti-hallucination).
-- prior_intel.known_findings seed HYPOTHESES: re-test whether each still reproduces and
-  whether it can now be driven deeper (a prior 'confirmed' lead is a depth opportunity).
+- prior_intel.known_findings seed HYPOTHESES. Prior HIGH/CRITICAL (and any `exploited`)
+  findings are MANDATORY verification branches: plan a replay of their exact stored
+  `raw_request` headers/query/body, `evidence_commands`, and `payloads`. A different
+  route, plain page GET, or weaker header set is a NEW test, not re-verification of the
+  prior finding, and must not be used to downgrade it.
 
 ================================================================================
 OUTPUT — PRIORITIZED ATTACK-TREE (return exactly this structure)

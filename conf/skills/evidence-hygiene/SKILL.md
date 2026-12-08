@@ -5,7 +5,17 @@ description: "Evidence-capture and PoC-redaction discipline for bug-bounty submi
 
 # EVIDENCE HYGIENE — PoC Capture & Redaction Discipline
 
-> Use this skill BEFORE capturing any screenshot, exporting any HAR, or attaching any evidence to a bug-bounty submission. It catches the most common evidence-hygiene mistakes that cause cookies to leak, PII to be shared without consent, or screenshots to be unsuitable for triage.
+> **BATITONG RAW-DASHBOARD POLICY (supersedes redaction-only guidance below).**
+> Dashboard/storage is the RAW evidence plane for authorized operators. Do **not**
+> manually replace secrets/PII with `<redacted>`/`***` in `dashboard_*` tool calls.
+> The provider egress layer replaces them with `__BTNG_SEC_<16hex>__` tokens; the MCP
+> tool layer detokenizes them before execution/storage. If you see a token, preserve
+> it EXACTLY. The redaction techniques in this skill still apply to artifacts that
+> are shared externally (triage screenshots, HARs, reports sent to third parties),
+> not to the dashboard's raw evidence store. Never exfiltrate real user PII to a
+> provider or third party.
+
+> Use this skill BEFORE capturing any screenshot, exporting any HAR, or attaching any evidence to a bug-bounty submission. It catches the most common evidence-hygiene mistakes that cause cookies to leak, PII to be shared without consent, or screenshots that are unsuitable for triage.
 
 The core principle: **Bug-bounty evidence is meant to convince a triager. Anything beyond that — live cookies, real-user PII, internal trace IDs that aren't useful — should not be in the evidence.**
 

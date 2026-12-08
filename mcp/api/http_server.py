@@ -4,10 +4,12 @@ Batitong — Web API Server (FastAPI)
 A thin HTTP gateway that exposes the existing JSON flat-file storage
 (`json_storage.py`) and live-push data to the React web frontend.
 
-Design contract (see docs/frontend-design.md):
-  - READ-ONLY over campaign/vulnerability/infrastructure/report data.
-  - The only WRITE surface is POST /launch, which spawns a new pentest
-    session via the batitong CLI. It never mutates existing campaign files.
+Design contract (see docs/frontend-design.md and docs/campaign-runtime.md):
+  - READS campaign/vulnerability/infrastructure/report data.
+  - WRITE surfaces are deliberately narrow: POST /launch and /prompt (spawn
+    the existing batitong CLI), campaign lifecycle (stop/continue/delete), and
+    the Phase 1 campaign runtime (schedule/cancel a durable retest). The
+    runtime never mutates findings and never executes tools itself.
   - Binds to 127.0.0.1 only — never exposed outside localhost.
 
 Run:
@@ -50,6 +52,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from api import campaign_runtime as runtime_mod
 from api import json_storage as store
 from api.proxy_pool import PROXY_MANAGER
 
@@ -542,6 +545,20 @@ class PromptRequest(BaseModel):
     model: Optional[str] = Field(default=None, max_length=128)
 
 
+class ScheduleRetestRequest(BaseModel):
+    """Schedule a durable follow-up run for a campaign.
+
+    Defaults are intentionally conservative: a one-off retest after 15 minutes,
+    with no interval. The runtime's admission gate still defers it while the
+    source campaign is live or the Zen account is in cooldown.
+    """
+
+    delay_seconds: int = Field(default=900, ge=0, le=7 * 24 * 3600)
+    interval_seconds: int = Field(default=0, ge=0, le=7 * 24 * 3600)
+    max_runs: int = Field(default=1, ge=1, le=10)
+    reason: Optional[str] = Field(default=None, max_length=200)
+
+
 # ---------------------------------------------------------------------------
 # Health & system
 # ---------------------------------------------------------------------------
@@ -897,12 +914,20 @@ def _fetch_remote_into_artifact(
     base = store.safe_artifact_token(base_name, "artifact")
     art_dir = store.ARTIFACTS_DIR / campaign_id
     art_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(art_dir, 0o700)
+    except OSError:
+        pass
     dest = art_dir / base
     if dest.exists():
         stem = base[: -(len(ext) + 1)] if ext else base
         base = f"{stem}_{uuid.uuid4().hex[:6]}.{ext}"
         dest = art_dir / base
     dest.write_bytes(data)
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
     mime = _ARTIFACT_MIME.get(ext, "application/octet-stream")
     return {
         "status": "fetched",
@@ -1008,12 +1033,20 @@ def retrieve_artifact(campaign_id: str, req: RetrieveArtifactRequest) -> Dict[st
     # 3) persist into the per-campaign artifact store (dedupe on collision).
     art_dir = store.ARTIFACTS_DIR / campaign_id
     art_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(art_dir, 0o700)
+    except OSError:
+        pass
     dest = art_dir / base
     if dest.exists():
         stem = base[: -(len(ext) + 1)] if ext else base
         base = f"{stem}_{uuid.uuid4().hex[:6]}.{ext}"
         dest = art_dir / base
     dest.write_bytes(raw)
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
     mime = _ARTIFACT_MIME.get(ext, "application/octet-stream")
     return {
         "status": "retrieved",
@@ -1044,9 +1077,11 @@ _LOOT_SECRET_RE = re.compile(
     r"(?i)\b(?:api[_-]?key|apikey|secret|access[_-]?token|auth[_-]?token|"
     r"client[_-]?secret|bearer|token)\b\s*[:=]\s*[\"']?([A-Za-z0-9._\-]{12,120})")
 _LOOT_BCRYPT_RE = re.compile(r"\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}")
+_LOOT_SHA256_RE = re.compile(r"\b[a-fA-F0-9]{64}\b")
 _LOOT_UNIXCRYPT_RE = re.compile(r"\$(?:1|5|6)\$[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{20,}")
 _LOOT_HASH_LABELED_RE = re.compile(
-    r"(?i)\b(?:ntlm|nthash|nt|lm|md5|sha1|sha-?256|hash)\b\s*[:=]\s*([a-fA-F0-9]{32,64})\b")
+    r"(?i)\b(?:ntlm|nthash|nt|lm|md5|sha1|sha-?256|passwordhash|passwdhash|hash)"
+    r"\b\s*[:=]\s*\\?[\"']?([a-fA-F0-9]{32,128})\b")
 _LOOT_CRED_PAIR_RE = re.compile(
     r"(?i)\b(?:user(?:name)?|login|email|account)\b\s*[:=]\s*[\"']?([^\s\"',;]{2,64})"
     r"[\"']?[\s,;/|]+(?:pass(?:word|wd)?|pwd|secret)\s*[:=]\s*[\"']?([^\s\"',;]{2,64})")
@@ -1077,6 +1112,11 @@ _LOOT_CATEGORIES = [
 
 def _loot_is_redacted(value: str) -> bool:
     s = value.strip().strip("\"'`").strip().lower()
+    # RAW-dashboard policy: legacy placeholders are still evidence of a field;
+    # keep them visible. Only drop benign object words / empty values so the
+    # Evidence view does not hide an actual recorded value.
+    if s in {"redacted", "<redacted>", "[redacted]", "***", "\u2022\u2022\u2022"}:
+        return False
     return (len(s) < 2 or s in _LOOT_REDACTION
             or re.fullmatch(r"[*x\u2022.\-_]{2,}", s) is not None)
 
@@ -1202,6 +1242,11 @@ def _extract_loot(campaign_id: str) -> Dict[str, Any]:
             add("hashes", m.group(0), f)
         for m in _LOOT_HASH_LABELED_RE.finditer(blob):
             add("hashes", m.group(1), f)
+        # Raw SHA-256 hashes are credential material and the dashboard is the
+        # raw evidence plane; surface them even without a "hash:" label so the
+        # Evidence tab matches the finding/report.
+        for m in _LOOT_SHA256_RE.finditer(blob):
+            add("hashes", m.group(0), f)
         for m in _LOOT_FILE_RE.finditer(blob):
             add("files", m.group(0), f)
         for m in _LOOT_URL_RE.finditer(blob):
@@ -1476,6 +1521,22 @@ async def terminal_stream(ws: WebSocket, campaign_id: str) -> None:
             pass
 
 
+def _detokenize_for_user(text: str) -> str:
+    """Restore redaction tokens ONLY for the authenticated operator UI.
+
+    Provider egress stays tokenized by the gateways. Dashboard/terminal users are
+    the raw-evidence plane and must see the real value; otherwise a model's
+    `__BTNG_SEC_*__` tool call is mistaken for the actual data.
+    """
+    if not isinstance(text, str) or "__BTNG_SEC_" not in text:
+        return text
+    try:
+        from api.redaction import detokenize_text
+        return detokenize_text(text)
+    except Exception:
+        return text
+
+
 async def _follow_campaign_log(ws: WebSocket, campaign_id: str) -> None:
     """Wait for the log file to exist, then tail it until the campaign ends."""
     log_path = None
@@ -1517,9 +1578,10 @@ async def _follow_campaign_log(ws: WebSocket, campaign_id: str) -> None:
         launch_id = m.group(1) if m else None
 
         while True:
-            chunk = fh.read()
+            # Read whole lines so a redaction token cannot be split across frames.
+            chunk = fh.readline()
             if chunk:
-                await ws.send_json({"type": "output", "data": chunk})
+                await ws.send_json({"type": "output", "data": _detokenize_for_user(chunk)})
                 continue
 
             campaign = store.load_campaign(campaign_id) or {}
@@ -1537,7 +1599,7 @@ async def _follow_campaign_log(ws: WebSocket, campaign_id: str) -> None:
                 # Drain any final bytes before closing.
                 tail = fh.read()
                 if tail:
-                    await ws.send_json({"type": "output", "data": tail})
+                    await ws.send_json({"type": "output", "data": _detokenize_for_user(tail)})
                 if proc_done and launch_id:
                     if _reap_or_fallback(launch_id, done_status) == "respawned":
                         continue  # fallback model running — keep streaming same log
@@ -1625,9 +1687,9 @@ async def _follow_launch_log(ws: WebSocket, launch_id: str) -> None:
 
     with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
         while True:
-            chunk = fh.read()
+            chunk = fh.readline()
             if chunk:
-                await ws.send_json({"type": "output", "data": chunk})
+                await ws.send_json({"type": "output", "data": _detokenize_for_user(chunk)})
                 continue
 
             proc = _LAUNCH_PROCS.get(launch_id)
@@ -1635,7 +1697,7 @@ async def _follow_launch_log(ws: WebSocket, launch_id: str) -> None:
             if finished:
                 tail = fh.read()
                 if tail:
-                    await ws.send_json({"type": "output", "data": tail})
+                    await ws.send_json({"type": "output", "data": _detokenize_for_user(tail)})
                 rc = proc.returncode if proc else None
                 status = "completed" if rc in (0, None) else "failed"
                 if _reap_or_fallback(launch_id, status) == "respawned":
@@ -2330,8 +2392,12 @@ def _list_opencode_models_cached(_bucket: int) -> "tuple[str, ...]":
     global _LAST_GOOD_ROSTER
     live_zen = _live_zen_free_models_cached(_bucket)
     try:
+        # --pure bypasses external OpenCode plugins. A plugin (including the
+        # Phase 2B dispatch gate) makes `opencode models` hang in 1.18.35, which
+        # would time out this roster query and hide same-provider peers such as
+        # Deepseek/deepseek-flash from the fallback chain.
         result = subprocess.run(
-            ["docker", "exec", _WORKER_CONTAINER, "opencode", "models"],
+            ["docker", "exec", _WORKER_CONTAINER, "opencode", "--pure", "models"],
             cwd=str(_REPO_ROOT), capture_output=True, text=True, timeout=20,
         )
         models: List[str] = []
@@ -2582,7 +2648,9 @@ def _campaign_for_launch_log(launch_id: str) -> Optional[Dict[str, Any]]:
     """
     log_path = _launch_log_path(launch_id)
     try:
-        content = log_path.read_text(encoding="utf-8", errors="replace")
+        content = _detokenize_for_user(
+            log_path.read_text(encoding="utf-8", errors="replace")
+        )
     except OSError:
         return None
     matches: List[Dict[str, Any]] = []
@@ -2624,7 +2692,9 @@ def _launch_prompt_for_campaign(campaign: Dict[str, Any]) -> Optional[str]:
         if not m:
             continue
         try:
-            content = logp.read_text(encoding="utf-8", errors="replace")
+            content = _detokenize_for_user(
+                logp.read_text(encoding="utf-8", errors="replace")
+            )
         except OSError:
             continue
         if ((sid and (f'"session_id":"{sid}"' in content
@@ -2685,7 +2755,14 @@ _OPENCODE_LOG = _PROJECT_ROOT / "batitong-settings" / "log" / "opencode.log"
 
 _QUOTA_FAIL_RE = re.compile(
     r"free usage limit reached|freeusagelimiterror|rate[\s_-]?limit|"
-    r"(?<!\d)429(?!\d)|quota exceeded",
+    r"(?<!\d)429(?!\d)|quota exceeded|quota exhausted|account-level quota",
+    re.IGNORECASE,
+)
+# Account-level exhaustion is NOT a model-quality failure: every free Zen model
+# shares it, so falling back through the model chain only burns time. Stop.
+_ACCOUNT_QUOTA_RE = re.compile(
+    r"account-level quota|accountquotaerror|"
+    r"all \d+ attempted egress(?:es)? returned 429",
     re.IGNORECASE,
 )
 _TRANSPORT_FAIL_RE = re.compile(
@@ -2697,7 +2774,8 @@ _MODEL_FAIL_RE = re.compile(
     r"free usage limit reached|freeusagelimiterror|"
     r"(?<!\d)429(?!\d)|payment required|unauthorized|authentication fails|"
     r"invalid api key|model[^\n]{0,40}not found|model is unavailable|"
-    r"no endpoints found|quota exceeded|unexpected server error|unknownerror|"
+    r"no endpoints found|quota exceeded|quota exhausted|account-level quota|"
+    r"unexpected server error|unknownerror|"
     r"cannot connect to api|unable to connect|"
     r"streaming response failed|request queue is full|overloaded_error|"
     r"upstream request failed|upstream response was not valid json|"
@@ -2861,6 +2939,12 @@ def _sync_agent_models(reasoning_model: str, execution_model: Optional[str] = No
         tmp = _OPENCODE_JSON.with_suffix(".tmp")
         tmp.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
         tmp.replace(_OPENCODE_JSON)
+        try:
+            # The config contains provider API keys; keep it owner-only even
+            # after a UI-triggered model sync rewrite.
+            os.chmod(_OPENCODE_JSON, 0o600)
+        except OSError:
+            pass
     except Exception:
         pass  # best-effort; the primary agent still uses --model
 
@@ -2900,12 +2984,11 @@ def _build_fallback_chain(initial: str) -> "list[str]":
     if not (initial and _SAFE_MODEL.match(initial)):
         return _ordered_free_models()[: 1 + _MAX_FALLBACK_ATTEMPTS]
     free_first = _ordered_free_models()
-    has_alt_exits = PROXY_MANAGER.available_exit_count() > 1
     if _is_free_model(initial):
-        # Only retry the SAME strong model (`big-pickle`) when a distinct verified
-        # proxy exit is available to rotate onto; never loop `big-pickle -> big-pickle`
-        # over the exact same IP when only 1 exit exists.
-        chain = [initial, initial] if (not initial.endswith("-free") and has_alt_exits) else [initial]
+        # Plane A: the Zen broker rotates egress per request, so retrying the
+        # SAME free model just to use a different proxy only burns fallback
+        # attempts. Keep one attempt per free model.
+        chain = [initial]
         for m in free_first:
             if m not in chain and _SAFE_MODEL.match(m):
                 chain.append(m)
@@ -3136,11 +3219,21 @@ def _launch_log_size(launch_id: str) -> int:
 
 
 def _child_env_with_proxy(proxy_url: Optional[str]) -> Dict[str, str]:
+    """Return a child environment with every proxy variable removed.
+
+    Plane A deliberately does NOT inject per-launch HTTP(S)_PROXY: the Zen
+    provider reaches the local broker via ``baseURL`` (127.0.0.1:18885) and the
+    broker owns egress selection. A global proxy here would also route every
+    OTHER provider (DeepSeek, etc.) through the Zen public pool and break it as
+    soon as one proxy dies — exactly the failure captured in
+    ``mcp/data/logs/launch_*.log``. Non-Zen providers must stay direct.
+    """
     env = dict(os.environ)
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+    for k in (
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "all_proxy",
+    ):
         env.pop(k, None)
-    if proxy_url:
-        env.update(PROXY_MANAGER.env_for_proxy(proxy_url))
     return env
 
 
@@ -3314,10 +3407,36 @@ def _try_opencode_log_error_fallback(launch_id: str) -> bool:
     cur_model = chain[idx] if idx < len(chain) else st.get("model")
     cur_proxy = st.get("proxy_url")
 
-    if _QUOTA_FAIL_RE.search(joined):
+    # Plane A: only Zen failures may influence the shared LLM egress pool.
+    # A DeepSeek/other-provider transport error must NOT put DIRECT or a Zen
+    # proxy into cooldown — those providers are direct-only by design.
+    provider_ids = {
+        p.lower() for p in re.findall(r"providerID=([A-Za-z0-9._-]+)", joined)
+    }
+    zen_error = not provider_ids or provider_ids == {"opencode"}
+
+    # Zen free-tier account/IP exhaustion is not fixed by trying another free
+    # model: they share the same account/quota. Stop the launch instead of
+    # burning through the fallback chain for ~20 minutes.
+    if zen_error and _ACCOUNT_QUOTA_RE.search(joined):
+        try:
+            with open(_launch_log_path(launch_id), "a", encoding="utf-8") as fh:
+                fh.write(
+                    "\n[BATITONG][FATAL] Zen account-level quota exhausted on every "
+                    "available egress. Stopping launch; model fallback cannot help. "
+                    "Wait for the quota reset or use a dedicated non-Zen provider "
+                    "(DeepSeek/paid API). A proxy only changes the IP, not the account quota.\n"
+                )
+        except OSError:
+            pass
+        _kill_launch_worker(launch_id, cur_model)
+        _finalize_launch_campaign(launch_id, "failed")
+        return True
+
+    if _QUOTA_FAIL_RE.search(joined) and zen_error:
         PROXY_MANAGER.mark_quota_limited(cur_proxy)
         reason = "quota/rate-limited"
-    elif _TRANSPORT_FAIL_RE.search(joined):
+    elif _TRANSPORT_FAIL_RE.search(joined) and zen_error:
         PROXY_MANAGER.mark_transport_failure(cur_proxy)
         reason = "proxy/network transport error"
     else:
@@ -3606,14 +3725,22 @@ def _do_fallback(
             _resolve_initial_model(st["prompt"], st.get("model")))
         st["chain"] = chain
     st["idx"] = int(st.get("idx", 0)) + 1
+    if reason == "stalled":
+        # A duplicate of the model that just stalled is not a recovery: it merely
+        # buys another silent timeout. Skip same-model duplicates so a pinned
+        # reasoning model falls through to its same-provider peer (e.g.
+        # Deepseek/deepseek-v4-pro -> Deepseek/deepseek-flash) before the free
+        # Zen tail. Provider errors keep the duplicate retry (transient failures).
+        while st["idx"] < len(chain) and chain[st["idx"]] == chain[st["idx"] - 1]:
+            st["idx"] += 1
     if st["idx"] >= len(chain):
         return False
     cur, nxt = chain[st["idx"] - 1], chain[st["idx"]]
     st["attempts"] = int(st.get("attempts", 0)) + 1
-    prev_proxy = st.get("proxy_url")
-    next_proxy = PROXY_MANAGER.select_exit(
-        rotate=rotate_proxy or (cur == nxt), previous=prev_proxy
-    )
+    # Plane A: egress is owned by the local Zen broker, not by per-launch
+    # HTTP(S)_PROXY env. Keep the state field for UI/back-compat but never
+    # select a proxy here (that previously broke non-Zen providers).
+    next_proxy = None
     # Only penalize model quality when failure was NOT an IP quota/proxy transport issue
     if "quota" not in reason and "transport" not in reason:
         _record_model_failure_safe(cur, st.get("prompt", ""))
@@ -3692,6 +3819,17 @@ def _finalize_launch_campaign(launch_id: str, status: str) -> None:
         except Exception:
             # Never let report generation crash the request/stream path.
             pass
+
+    # Phase 1: record the terminal campaign and (only when explicitly enabled via
+    # BATITONG_RUNTIME_AUTO_RETEST) enqueue one bounded, cooldown-aware retest.
+    # The runtime watermark makes this idempotent even if the reaper finalizes
+    # the same campaign again. Default OFF = no behavior change.
+    try:
+        fresh = store.load_campaign(cid)
+        if fresh:
+            _runtime_auto_retest(fresh, _campaign_status(fresh.get("status")))
+    except Exception:
+        pass
 
     # Adaptive routing: credit the model that produced this run (once per launch,
     # after the campaign is in its final state) so future launches on this stack
@@ -3918,8 +4056,16 @@ async def _proxy_pool_maintainer() -> None:
 
 @app.on_event("startup")
 async def _start_launch_reaper() -> None:
+    # Requeue only jobs that were running when THIS web-api process died. This
+    # is a startup-only mutation; importing the module (CLI/health script) must
+    # never touch the live queue.
+    try:
+        CAMPAIGN_RUNTIME.recover_startup()
+    except Exception as exc:
+        print(f"[runtime] startup recovery failed: {exc}", file=sys.stderr)
     asyncio.create_task(_launch_reaper())
     asyncio.create_task(_proxy_pool_maintainer())
+    asyncio.create_task(_campaign_runtime_loop())
 
 
 @app.post(f"{API_PREFIX}/launch")
@@ -4032,19 +4178,17 @@ def _agent_args_for_prompt(prompt: str, model: Optional[str] = None) -> "list[st
     return args
 
 
-def _spawn_launch(prompt: str, model: Optional[str] = None) -> "tuple[str, int]":
-    """
-    Spawn the batitong CLI for ``prompt`` and register it for live streaming.
+def _resolve_launch_model(prompt: str, model: Optional[str] = None) -> Optional[str]:
+    """Resolve the launch model once, using the documented precedence.
 
-    Shared by POST /launch and the campaign Continue endpoint. Returns the
-    server-generated ``launch_id`` and the child process pid.
+    Model precedence (adaptive routing is a LAST resort and must NEVER override
+    an explicit choice):
+      1. a model passed by the caller (the Prompt console picker / scheduler),
+      2. a MODEL="..." pin the operator set in the launch prompt,
+      3. adaptive routing to the historically best free model for this target.
+    Shared by /launch, /continue, and the campaign runtime so a queued job uses
+    the same model it was admitted for.
     """
-    # Model precedence (adaptive routing is a LAST resort and must NEVER override
-    # an explicit choice):
-    #   1. a model passed by the caller (the Prompt console picker),
-    #   2. a MODEL="..." pin the operator set in the launch prompt (the Launch
-    #      page model picker sends the selection as a MODEL flag),
-    #   3. adaptive routing to the historically best free model for this target.
     chosen = (model or "").strip()
     if not chosen:
         mm = re.search(r'MODEL\s*=\s*"?([A-Za-z0-9][A-Za-z0-9._/:-]*)"?', prompt)
@@ -4054,7 +4198,17 @@ def _spawn_launch(prompt: str, model: Optional[str] = None) -> "tuple[str, int]"
         routed = _routed_model_for_prompt(prompt)
         if routed:
             chosen = routed
-    model = chosen or None
+    return chosen or None
+
+
+def _spawn_launch(prompt: str, model: Optional[str] = None) -> "tuple[str, int]":
+    """
+    Spawn the batitong CLI for ``prompt`` and register it for live streaming.
+
+    Shared by POST /launch and the campaign Continue endpoint. Returns the
+    server-generated ``launch_id`` and the child process pid.
+    """
+    model = _resolve_launch_model(prompt, model)
 
     # ── FIX: propagate the resolved model to ALL agents in opencode.json ──
     # The --model CLI flag only overrides the PRIMARY agent; sub-agents dispatched
@@ -4072,7 +4226,15 @@ def _spawn_launch(prompt: str, model: Optional[str] = None) -> "tuple[str, int]"
     launch_id = secrets.token_hex(8)
     try:
         store.LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(store.LOGS_DIR, 0o700)
+        except OSError:
+            pass
         log_file = open(_launch_log_path(launch_id), "w", encoding="utf-8")
+        try:
+            os.chmod(_launch_log_path(launch_id), 0o600)
+        except OSError:
+            pass
     except OSError as exc:
         raise HTTPException(
             status_code=500, detail=f"Failed to prepare launch log: {exc}"
@@ -4081,11 +4243,15 @@ def _spawn_launch(prompt: str, model: Optional[str] = None) -> "tuple[str, int]"
     # Persist the launch prompt so a later Continue can replay the SAME steering
     # flags (FOCUS/TECH/SCOPE/ATTACK/...); the campaign JSON only stores the mode.
     try:
-        _launch_prompt_path(launch_id).write_text(prompt, encoding="utf-8")
+        _prompt_path = _launch_prompt_path(launch_id)
+        _prompt_path.write_text(prompt, encoding="utf-8")
+        os.chmod(_prompt_path, 0o600)
     except OSError:
         pass
 
-    selected_proxy = PROXY_MANAGER.select_exit(rotate=False, previous=None)
+    # Plane A: no per-launch proxy env. Zen reaches the local broker via its
+    # baseURL; every other provider stays direct.
+    selected_proxy = None
     try:
         proc = subprocess.Popen(
             [str(_LAUNCH_SCRIPT), prompt, *_agent_args_for_prompt(prompt, model)],
@@ -4105,6 +4271,204 @@ def _spawn_launch(prompt: str, model: Optional[str] = None) -> "tuple[str, int]"
     _LAUNCH_PROCS[launch_id] = proc
     _register_fallback(launch_id, prompt, model, proxy_url=selected_proxy)
     return launch_id, proc.pid
+
+
+# ---------------------------------------------------------------------------
+# Campaign runtime (Phase 1): durable retest scheduler + launch admission
+#
+# See docs/campaign-runtime.md. The scheduler lives in the web-api process
+# because this process already owns _spawn_launch/_LAUNCH_PROCS and Docker
+# access. It never executes tools, never writes findings, and never changes the
+# Zen forwarder/redaction path; it only decides WHEN the existing launcher may
+# start a queued follow-up run.
+# ---------------------------------------------------------------------------
+
+_RUNTIME_ACTIVE_CACHE: Dict[str, Any] = {"at": 0.0, "count": 0, "models": []}
+_RUNTIME_ACTIVE_CACHE_TTL_S = 30.0
+
+
+def _runtime_live_worker_snapshot() -> "tuple[int, list[str]]":
+    """Count real campaign workers, not just this process's launch handles.
+
+    A web-api restart clears ``_LAUNCH_PROCS`` while the in-container worker
+    survives. Falling back to the /proc scan prevents the scheduler from
+    double-launching during that window. The scan is cached for 30 s and only
+    runs when no in-memory launch is alive.
+    """
+    now = time.time()
+    in_memory = sum(1 for p in list(_LAUNCH_PROCS.values()) if p.poll() is None)
+    cache_fresh = (
+        now - float(_RUNTIME_ACTIVE_CACHE.get("at") or 0.0) < _RUNTIME_ACTIVE_CACHE_TTL_S
+    )
+    if cache_fresh:
+        cached_count = int(_RUNTIME_ACTIVE_CACHE.get("count") or 0)
+        cached_models = list(_RUNTIME_ACTIVE_CACHE.get("models") or [])
+        # Never undercount a launch this process still owns. The scan is a
+        # *hint* about workers that survived a restart, not a replacement for
+        # the in-memory registry.
+        return max(in_memory, cached_count), cached_models
+    count = 0
+    models: List[str] = []
+    try:
+        for line in _live_worker_cmdlines():
+            count += 1
+            match = re.search(r"--model(?:=|\s+)([^\s\"']+)", line)
+            if match:
+                models.append(match.group(1))
+    except Exception:
+        pass
+    _RUNTIME_ACTIVE_CACHE.update({"at": now, "count": count, "models": models})
+    return max(in_memory, count), models
+
+
+def _runtime_admit(job: Dict[str, Any]) -> "tuple[bool, str, int]":
+    """Admission gate: the only place that decides a queued run may start."""
+    campaign_id = str(job.get("campaign_id") or "")
+    try:
+        campaign = store.load_campaign(campaign_id)
+    except Exception:
+        campaign = None
+
+    # A retest must not race the run it is meant to follow.
+    if campaign and _campaign_status(campaign.get("status")) == "live":
+        return False, "source campaign still live", 60
+
+    active, _models = _runtime_live_worker_snapshot()
+    cap = max(1, int(CAMPAIGN_RUNTIME.cfg.max_active))
+    if active >= cap:
+        return False, f"active-run cap reached ({active}/{cap})", 15
+
+    # Zen only: honour the broker's account cooldown / dead-egress state. This
+    # is the same state the forwarder enforces, read via the dashboard overlay,
+    # so a queued run never burns quota during a known cooldown.
+    model = str(job.get("model") or "")
+    if model.startswith("opencode/"):
+        try:
+            snap = PROXY_MANAGER.snapshot()
+        except Exception:
+            snap = {}
+        try:
+            account_cd = int(snap.get("account_cooldown_remaining_s") or 0)
+        except (TypeError, ValueError):
+            account_cd = 0
+        if account_cd > 0:
+            return False, f"zen account cooldown {account_cd}s", max(
+                30, min(account_cd + 5, 3600)
+            )
+        direct_ok = bool(snap.get("direct_healthy", True))
+        try:
+            healthy_proxies = int(snap.get("healthy_proxy_count") or 0)
+        except (TypeError, ValueError):
+            healthy_proxies = 0
+        if not direct_ok and healthy_proxies == 0:
+            try:
+                wait_s = int(snap.get("direct_cooldown_remaining_s") or 300)
+            except (TypeError, ValueError):
+                wait_s = 300
+            return False, "zen egress cooling down", max(30, min(wait_s + 5, 3600))
+
+    return True, "", 0
+
+
+def _runtime_launch(job: Dict[str, Any]) -> "tuple[str, int]":
+    """Spawn a queued job through the same validated launcher as /launch."""
+    prompt = str(job.get("prompt") or "")
+    model = str(job.get("model") or "").strip() or None
+    return _spawn_launch(prompt, model=model)
+
+
+def _runtime_launch_alive(launch_id: str) -> bool:
+    proc = _LAUNCH_PROCS.get(str(launch_id or ""))
+    return bool(proc and proc.poll() is None)
+
+
+def _runtime_campaign(campaign_id: str) -> Optional[Dict[str, Any]]:
+    return store.load_campaign(campaign_id)
+
+
+def _runtime_newer_campaign(campaign: Dict[str, Any]) -> bool:
+    """True when the operator already continued this target in a newer campaign.
+
+    Auto-retest must not re-run a target when a newer run already exists; the
+    operator's manual action is authoritative.
+    """
+    target_id = str(campaign.get("target_id") or "")
+    created = str(campaign.get("date") or "")
+    cid = str(campaign.get("id") or "")
+    if not target_id or not created:
+        return False
+    try:
+        for other in store.load_campaigns():
+            if str(other.get("id") or "") == cid:
+                continue
+            if str(other.get("target_id") or "") != target_id:
+                continue
+            if str(other.get("date") or "") > created:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _runtime_job_model(prompt: str) -> str:
+    """Resolve the model a queued job will use, including opencode's default.
+
+    An empty id would make the admission gate blind to the Zen/DeepSeek split.
+    Freezing the resolved default in the job keeps the queue, the UI, and the
+    actual launch on the same model.
+    """
+    try:
+        model = _resolve_launch_model(prompt, None) or _current_default_model()
+    except Exception:
+        model = ""
+    return model if model and _SAFE_MODEL.match(model) else ""
+
+
+def _runtime_auto_retest(campaign: Dict[str, Any], status: str) -> None:
+    """Record a terminal campaign and optionally enqueue a bounded retest.
+
+    Default OFF (``BATITONG_RUNTIME_AUTO_RETEST`` empty): this only writes a
+    watermark. The watermark + per-target daily cap in the runtime keep an
+    enabled policy one-shot and loop-safe.
+    """
+    try:
+        prompt, mode, _recovered, target = _build_continue_prompt(campaign)
+    except Exception:
+        return
+    model = _runtime_job_model(prompt)
+    try:
+        CAMPAIGN_RUNTIME.note_terminal(
+            campaign, status, prompt=prompt, model=model, mode=mode, target=target
+        )
+    except Exception as exc:
+        print(f"[runtime] auto-retest skipped: {exc}", file=sys.stderr)
+
+
+CAMPAIGN_RUNTIME = runtime_mod.CampaignRuntime(
+    store.DATA_DIR / "runtime.json",
+    runtime_mod.RuntimeHooks(
+        launch=_runtime_launch,
+        admit=_runtime_admit,
+        launch_alive=_runtime_launch_alive,
+        campaign=_runtime_campaign,
+        newer_campaign=_runtime_newer_campaign,
+    ),
+)
+
+
+async def _campaign_runtime_loop() -> None:
+    """Durable scheduler tick. Runs in a worker thread; never blocks the loop."""
+    # Let the app finish starting and the reaper reconcile orphaned campaigns.
+    await asyncio.sleep(5.0)
+    while True:
+        try:
+            # Warm the worker-count cache OUTSIDE the runtime file lock: the
+            # /proc scan can take seconds and must not block /runtime/status.
+            await asyncio.to_thread(_runtime_live_worker_snapshot)
+            await asyncio.to_thread(CAMPAIGN_RUNTIME.tick)
+        except Exception as exc:
+            print(f"[runtime] tick failed: {exc}", file=sys.stderr)
+        await asyncio.sleep(max(1.0, min(300.0, CAMPAIGN_RUNTIME.cfg.tick_seconds)))
 
 
 # ---------------------------------------------------------------------------
@@ -4236,6 +4600,35 @@ def stop_campaign(campaign_id: str) -> Dict[str, Any]:
     return shaped
 
 
+def _build_continue_prompt(campaign: Dict[str, Any]) -> "tuple[str, str, int, str]":
+    """Build the replay prompt for Continue / a scheduled retest.
+
+    Single source of truth: the manual Continue endpoint and the campaign
+    runtime must re-dispatch the SAME target, engagement mode, and steering
+    flags. Returns ``(prompt, mode, recovered_count, target)``.
+    """
+    target = _campaign_target_token(campaign)
+    if not target:
+        raise HTTPException(status_code=400, detail="Cannot resolve campaign target")
+    if not _SAFE_TARGET.match(target):
+        raise HTTPException(status_code=400, detail="Campaign target is not launchable")
+
+    # Preserve the original engagement mode so the SAME orchestrator agent and
+    # rules of engagement are re-applied. _agent_args_for_prompt() parses this
+    # MODE token to pick pentest/redteam/bugbounty; without it, Continue would
+    # fall back to the pentest orchestrator regardless of the campaign's mode.
+    # We ALSO replay the original launch steering (FOCUS/TECH/SCOPE/ATTACK/...)
+    # recovered from the launch sidecar, so a continued run keeps the same
+    # tech-focus / skill priming as the first launch (not a broad re-plan).
+    mode = str(campaign.get("engagement_mode", "") or "").strip().lower()
+    parts = [f"TARGET: {target}"]
+    if mode in _MODE_AGENT:
+        parts.append(f'MODE="{mode}"')
+    recovered = _recover_launch_flags(campaign, skip={"MODE", "MODEL", "TARGET"})
+    parts += recovered
+    return " ".join(parts), mode, len(recovered), target
+
+
 @app.post(f"{API_PREFIX}/campaigns/{{campaign_id}}/continue")
 def continue_campaign(campaign_id: str) -> Dict[str, Any]:
     """
@@ -4261,26 +4654,7 @@ def continue_campaign(campaign_id: str) -> Dict[str, Any]:
     if not _LAUNCH_SCRIPT.exists():
         raise HTTPException(status_code=503, detail="Launch script not available")
 
-    target = _campaign_target_token(campaign)
-    if not target:
-        raise HTTPException(status_code=400, detail="Cannot resolve campaign target")
-    if not _SAFE_TARGET.match(target):
-        raise HTTPException(status_code=400, detail="Campaign target is not launchable")
-
-    # Preserve the original engagement mode so the SAME orchestrator agent and
-    # rules of engagement are re-applied. _agent_args_for_prompt() parses this
-    # MODE token to pick pentest/redteam/bugbounty; without it, Continue would
-    # fall back to the pentest orchestrator regardless of the campaign's mode.
-    # We ALSO replay the original launch steering (FOCUS/TECH/SCOPE/ATTACK/...)
-    # recovered from the launch sidecar, so a continued run keeps the same
-    # tech-focus / skill priming as the first launch (not a broad re-plan).
-    mode = str(campaign.get("engagement_mode", "") or "").strip().lower()
-    prompt_parts = [f"TARGET: {target}"]
-    if mode in _MODE_AGENT:
-        prompt_parts.append(f'MODE="{mode}"')
-    recovered = _recover_launch_flags(campaign, skip={"MODE", "MODEL", "TARGET"})
-    prompt_parts += recovered
-    prompt = " ".join(prompt_parts)
+    prompt, mode, recovered, target = _build_continue_prompt(campaign)
     launch_id, pid = _spawn_launch(prompt)
     return {
         "status": "starting",
@@ -4289,12 +4663,143 @@ def continue_campaign(campaign_id: str) -> Dict[str, Any]:
         "prompt": prompt,
         "campaign_id": campaign_id,
         "engagement_mode": mode or "pentest",
-        "focus_restored": len(recovered),
+        "focus_restored": recovered,
         "message": (
             f"Resuming {mode or 'pentest'} assessment of {target}. "
             "Watch /campaigns for activity."
         ),
     }
+
+
+@app.get(f"{API_PREFIX}/runtime/status")
+def runtime_status() -> Dict[str, Any]:
+    """Scheduler limits, queued jobs, and the live admission state.
+
+    This is the operator view of docs/campaign-runtime.md. It exposes no proxy
+    credentials or raw provider data — only the same health numbers the Settings
+    proxy panel already shows.
+    """
+    state = CAMPAIGN_RUNTIME.status()
+    try:
+        snap = PROXY_MANAGER.snapshot()
+    except Exception:
+        snap = {}
+    active, models = _runtime_live_worker_snapshot()
+    state["admission"] = {
+        "active_launches": active,
+        "active_models": models,
+        "account_cooldown_remaining_s": int(
+            snap.get("account_cooldown_remaining_s") or 0
+        ),
+        "direct_healthy": bool(snap.get("direct_healthy", True)),
+        "healthy_proxy_count": int(snap.get("healthy_proxy_count") or 0),
+        "require_canary_effective": bool(
+            (snap.get("policy") or {}).get("require_canary_effective")
+        ),
+    }
+    return state
+
+
+@app.get(f"{API_PREFIX}/campaigns/{{campaign_id}}/schedule")
+def get_campaign_schedule(campaign_id: str) -> Dict[str, Any]:
+    """Jobs associated with a campaign (active first, newest first)."""
+    if not store.load_campaign(campaign_id):
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    return {
+        "campaign_id": campaign_id,
+        "jobs": CAMPAIGN_RUNTIME.status_for_campaign(campaign_id),
+    }
+
+
+@app.get(f"{API_PREFIX}/campaigns/{{campaign_id}}/blackboard")
+def get_campaign_blackboard(campaign_id: str) -> Dict[str, Any]:
+    """Read-only projection of the campaign's facts/intents/hints.
+
+    The MCP server (inside the opencode container) is the writer; this endpoint
+    is the dashboard reader. It never mutates the blackboard and inherits the
+    dashboard auth middleware.
+    """
+    if not store.load_campaign(campaign_id):
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    try:
+        from api.blackboard import BLACKBOARD
+        return BLACKBOARD.snapshot(campaign_id)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Blackboard unavailable: {exc}") from exc
+
+
+@app.post(f"{API_PREFIX}/campaigns/{{campaign_id}}/schedule")
+def schedule_campaign_retest(
+    campaign_id: str, req: ScheduleRetestRequest
+) -> Dict[str, Any]:
+    """Create/update the single active retest job for a campaign.
+
+    Idempotent: calling twice updates the existing pending/running job instead
+    of creating a second worker. Admission is evaluated at tick time, so this
+    endpoint never launches synchronously and never blocks the request.
+    """
+    campaign = store.load_campaign(campaign_id)
+    if not campaign:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    if not _LAUNCH_SCRIPT.exists():
+        raise HTTPException(status_code=503, detail="Launch script not available")
+
+    prompt, mode, recovered, target = _build_continue_prompt(campaign)
+    model = _runtime_job_model(prompt)
+    try:
+        job = CAMPAIGN_RUNTIME.schedule(
+            campaign_id,
+            target=target,
+            prompt=prompt,
+            model=model,
+            mode=mode or "pentest",
+            delay_seconds=req.delay_seconds,
+            interval_seconds=req.interval_seconds,
+            max_runs=req.max_runs,
+            reason=req.reason or "operator",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        runtime_state = CAMPAIGN_RUNTIME.status()
+        model_text = str(job.get("model") or "")
+        provider = model_text.split("/", 1)[0] if "/" in model_text else ""
+        provider_cap = int(CAMPAIGN_RUNTIME.cfg.max_per_provider)
+        provider_active = int(
+            (runtime_state.get("running_by_provider") or {}).get(provider) or 0
+        )
+        if provider and provider_active >= provider_cap:
+            ready, reason, retry_s = (
+                False, f"provider {provider} cap reached ({provider_active}/{provider_cap})", 30,
+            )
+        else:
+            ready, reason, retry_s = _runtime_admit(job)
+    except Exception:
+        ready, reason, retry_s = False, "admission unavailable", 60
+    return {
+        "status": "scheduled",
+        "campaign_id": campaign_id,
+        "target": target,
+        "engagement_mode": mode or "pentest",
+        "focus_restored": recovered,
+        "model": model,
+        "job": job,
+        "admission": {
+            "ready": ready,
+            "reason": reason,
+            "retry_after_s": retry_s,
+        },
+    }
+
+
+@app.delete(f"{API_PREFIX}/runtime/jobs/{{job_id}}")
+def cancel_runtime_job(job_id: str) -> Dict[str, Any]:
+    """Cancel a queued job. A launch already in flight is not killed."""
+    job = CAMPAIGN_RUNTIME.cancel(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {"status": job.get("status", "cancelled"), "job": job}
 
 
 @app.delete(f"{API_PREFIX}/campaigns/{{campaign_id}}")
@@ -4503,6 +5008,13 @@ class ProxySettingsUpdate(BaseModel):
     mode: Optional[str] = Field(default=None, max_length=32)
     auto_public_sources: Optional[bool] = None
     custom_proxies: Optional[str] = Field(default=None, max_length=32000)
+    # A3 policy (optional; omitted = leave unchanged). sticky is tri-state in
+    # the file (null = inherit env/default), but the API only sets true/false.
+    sticky: Optional[bool] = None
+    sticky_ttl_ms: Optional[int] = Field(default=None, ge=60000, le=86400000)
+    # Strict admission: only L2-proven exits. Omitted = leave unchanged; the
+    # file default (null) stays permissive so new proxies are not blocked.
+    require_canary: Optional[bool] = None
 
 
 @app.get(f"{API_PREFIX}/settings/proxies")
@@ -4519,6 +5031,9 @@ def save_proxy_settings(req: ProxySettingsUpdate) -> Dict[str, Any]:
             mode=req.mode,
             auto_public_sources=req.auto_public_sources,
             custom_proxies=req.custom_proxies,
+            sticky=req.sticky,
+            sticky_ttl_ms=req.sticky_ttl_ms,
+            require_canary=req.require_canary,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -4531,6 +5046,22 @@ def refresh_proxy_pool(wait: bool = Query(default=False)) -> Dict[str, Any]:
         PROXY_MANAGER.refresh(force=True)
         return PROXY_MANAGER.snapshot()
     return PROXY_MANAGER.trigger_refresh_async()
+
+
+_CANARY_SENTINEL = store.DATA_DIR / ".proxy_canary_requested"
+
+
+@app.post(f"{API_PREFIX}/settings/proxies/canary")
+def request_proxy_canary() -> Dict[str, Any]:
+    """Ask the broker to run an immediate active canary (L2 POST+SSE / L3)."""
+    try:
+        _CANARY_SENTINEL.parent.mkdir(parents=True, exist_ok=True)
+        _CANARY_SENTINEL.write_text(str(time.time()), encoding="utf-8")
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500, detail=f"Could not request canary: {exc}"
+        ) from exc
+    return {"requested": True}
 
 
 # ---------------------------------------------------------------------------
@@ -5040,6 +5571,7 @@ async def mobile_upload(file: UploadFile = File(...)) -> Dict[str, Any]:
     dest_dir = _UPLOADS_DIR / upload_id
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(dest_dir, 0o700)
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Cannot create upload dir: {exc}")
     dest = dest_dir / safe_name
@@ -5083,6 +5615,10 @@ async def mobile_upload(file: UploadFile = File(...)) -> Dict[str, Any]:
     if size == 0:
         _cleanup_partial_upload(dest, dest_dir)
         raise HTTPException(status_code=400, detail="Empty file.")
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
 
     meta = {
         "upload_id": upload_id,
@@ -5095,7 +5631,9 @@ async def mobile_upload(file: UploadFile = File(...)) -> Dict[str, Any]:
         "container_path": f"{_MOBILE_UPLOAD_MOUNT}/{upload_id}/{safe_name}",
     }
     try:
-        (dest_dir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        _meta_path = dest_dir / "meta.json"
+        _meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        os.chmod(_meta_path, 0o600)
     except OSError:
         pass  # non-fatal; analyze can still reconstruct the path from the id
     return meta

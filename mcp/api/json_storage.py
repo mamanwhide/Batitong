@@ -1,5 +1,5 @@
 """
-Darkmoon Dashboard — JSON Storage Layer
+Batitong Dashboard — JSON Storage Layer
 
 Reads/writes all data from filesystem JSON files.
 No database. Pure JSON file storage.
@@ -42,6 +42,7 @@ ARTIFACTS_DIR = DATA_DIR / "artifacts"   # per-campaign evidence (screenshots, d
 LESSONS_FILE = DATA_DIR / "lessons.json"  # self-improvement store (evidence-backed)
 MODEL_STATS_FILE = DATA_DIR / "model_stats.json"  # adaptive model-routing scores
 ACCESS_DIR = DATA_DIR / "access"          # per-campaign compromise state (footholds)
+BLACKBOARD_DIR = DATA_DIR / "blackboard"  # per-campaign facts/intents/hints (Phase 2A)
 
 # ---------------------------------------------------------------------------
 # Evidence-artifact policy — SINGLE SOURCE OF TRUTH
@@ -122,10 +123,25 @@ def _read_json(path: Path) -> Any:
 
 
 def _write_json(path: Path, data: Any) -> None:
-    """Write data as pretty-printed JSON."""
+    """Write data as pretty-printed JSON, atomically and owner-only.
+
+    Dashboard storage is now the RAW evidence plane, so every JSON file may
+    contain secrets/PII. Keep files 0600 and their directories 0700; the
+    web-api/opencode containers both run as root and remain able to read them.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------------------
@@ -269,9 +285,9 @@ def save_campaign(campaign: Dict[str, Any]) -> None:
 def delete_campaign(campaign_id: str) -> Dict[str, bool]:
     """
     Permanently remove a campaign and its associated per-campaign data files
-    (vulnerabilities and infrastructure). Report files under REPORTS_DIR are
-    intentionally left untouched — they are the engagement deliverable and are
-    listed independently on the Reports page.
+    (findings, infrastructure, access, blackboard). Report files under REPORTS_DIR
+    are intentionally left untouched — they are the engagement deliverable and
+    are listed independently on the Reports page.
 
     Returns a map of {file_kind: removed?} for each candidate file.
     """
@@ -283,6 +299,9 @@ def delete_campaign(campaign_id: str) -> Dict[str, bool]:
         "vulnerabilities": VULNERABILITIES_DIR / f"{cid}.json",
         "infrastructure": INFRASTRUCTURE_DIR / f"{cid}.json",
         "access": ACCESS_DIR / f"{cid}.json",
+        "blackboard": BLACKBOARD_DIR / f"{cid}.json",
+        "blackboard_lock": BLACKBOARD_DIR / f"{cid}.lock",
+        "blackboard_audit": BLACKBOARD_DIR / f"{cid}.dispatch.jsonl",
     }
     removed: Dict[str, bool] = {}
     for kind, path in candidates.items():
@@ -503,6 +522,11 @@ def _find_launch_log_for_campaign(cid: str, sid: str) -> Optional[Path]:
     for lp in logs:
         try:
             content = lp.read_text(encoding="utf-8", errors="replace")
+            # Old logs may contain provider-redaction tokens around session_id.
+            # Correlate against the raw value, never the token.
+            if "__BTNG_SEC_" in content:
+                from api.redaction import detokenize_text
+                content = detokenize_text(content)
         except OSError:
             continue
         if any(n in content for n in needles):

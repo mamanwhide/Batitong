@@ -490,7 +490,7 @@ Controls: zoom, fit-view, minimap (bottom right), export as PNG.
 │ REPORTS  (6 files)                                           │
 │ ──────────────────────────────────────────────────────────── │
 │ [campaign_camp_abc1_20260620.md]  14.2 KB  Jun 20 15:04     │
-│ [pentest_report_example_com.md]   22.1 KB  Jun 19 09:30     │
+│ [assessment_report_example_com.md] 22.1 KB  Jun 19 09:30    │
 │ ...                                                          │
 └──────────────────────────────────────────────────────────────┘
 ```

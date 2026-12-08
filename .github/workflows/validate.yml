@@ -45,6 +45,17 @@ jobs:
           set -e
           find mcp -name '*.py' -print0 | xargs -0 -n1 python3 -m py_compile
 
+  runtime-tests:
+    name: Campaign runtime unit tests (Phase 1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: python3 -m unittest (stdlib-only scheduler)
+        run: python3 -m unittest discover -s mcp/tests -v
+
   js-syntax:
     name: JS syntax (conf/*.js, scripts/*.cjs)
     runs-on: ubuntu-latest
@@ -59,6 +70,10 @@ jobs:
           find conf scripts -name '*.js' -o -name '*.cjs' | while read -r f; do
             node --check "$f"
           done
+      - name: Blackboard dispatch gate tests (Node type-stripping)
+        run: node --experimental-strip-types scripts/test-blackboard-gate.mjs
+      - name: Redactor correlation-id regression (session_id must stay visible)
+        run: node --experimental-default-type=module scripts/test-redactor-ids.mjs
 
   compose-config:
     name: Docker Compose config syntax

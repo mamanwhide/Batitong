@@ -19,10 +19,14 @@ from src.tools.core.executor import GenericExecutor
 from src.tools.core.health import HealthChecker
 from src.tools.workflows.list_workflows import WorkflowRegistry
 from src.tools.mobile.analyzer import MobileAnalyzer
+from src.redaction_middleware import DetokenizeMiddleware
 
 
 # Initialize FastMCP server
 mcp = FastMCP("Batitong CyberSecurity")
+# Provider-bound payloads are tokenized by the egress redactor; restore raw
+# values at the tool boundary so execution keeps full capability.
+mcp.add_middleware(DetokenizeMiddleware())
 
 # Initialize Docker client
 docker_client = BatitongDockerClient(
@@ -568,9 +572,11 @@ def dashboard_push_finding(
         plugin_or_component: Vulnerable component name
         raw_request: Raw HTTP request (MANDATORY evidence for status >= confirmed)
         raw_response: Raw HTTP response (MANDATORY evidence for status >= confirmed)
-        extracted_data: Objective artifact proving the objective was met — a REDACTED
-            token, row counts, file listing, DB name, etc. REQUIRED for "exploited".
-            Never include real user PII; use canary/marker data.
+        extracted_data: Objective artifact proving the objective was met — the RAW
+            token/value, row counts, file listing, DB name, etc. REQUIRED for
+            "exploited". Do NOT manually replace it with <redacted>/***; the
+            dashboard stores raw evidence and the provider egress layer tokenizes
+            provider-bound copies. Preserve __BTNG_SEC_...__ tokens exactly.
         screenshots: Newline-separated screenshot paths/descriptions (e.g. from the
             headless-browser agent demonstrating XSS execution / cookie theft).
         chain_id: Stable ID grouping findings into ONE attack chain (e.g. "chain_ato_1").
@@ -748,6 +754,8 @@ def dashboard_finalize_campaign(
     executive_summary: str = "",
     report_markdown: Optional[str] = None,
     force_finalize: bool = False,
+    force_reason: str = "",
+    agents_dispatched: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Finalize a campaign on the Batitong Dashboard.
@@ -770,6 +778,14 @@ def dashboard_finalize_campaign(
         report_markdown: Full markdown report content
         force_finalize: Bypass the depth gate for a justified close (offline target,
             mode ceiling, or every remaining gap documented as a proven-negative).
+        force_reason: One-line justification persisted with the campaign when
+            force_finalize=True. A forced close with open gaps is recorded as
+            partial/coverage-incomplete, never as a clean completed run.
+        agents_dispatched: Optional ledger of EVERY agent actually dispatched this
+            run, e.g. [{"agent": "orchestrator", "level": 0},
+            {"agent": "tester", "level": 1}, {"agent": "verifier", "level": 1}].
+            It is merged with finding attribution, so passing the testing/verifier
+            agents does not erase the specialists that pushed findings.
 
     Returns:
         Dictionary with final status, findings count, risk level — or, when the depth
@@ -847,6 +863,8 @@ def dashboard_finalize_campaign(
         executive_summary=executive_summary,
         report_markdown=resolved_markdown,
         force_finalize=force_finalize,
+        force_reason=force_reason,
+        agents_dispatched=agents_dispatched,
     )
 
 
@@ -917,21 +935,23 @@ def dashboard_save_artifact(
     kind: str = "screenshot",
     finding_id: str = "",
 ) -> Dict[str, Any]:
-    """Persist a binary/text EVIDENCE ARTIFACT (screenshot, HAR, PCAP, redacted
+    """Persist a binary/text EVIDENCE ARTIFACT (screenshot, HAR, PCAP, raw
     dump) to the per-campaign store and get back a SERVED URL to reference in a
     finding.
 
     Use this when the proof CANNOT be inlined as text:
       - a screenshot of exploit/takeover execution (kind="screenshot"),
-      - a large redacted extraction dump / file listing (kind="extraction"),
+      - a large raw extraction dump / file listing (kind="extraction"),
       - a HAR / PCAP capture (kind="capture"),
       - a COLLECTED loot file you exfiltrated as proof (kind="loot"): a dumped
         DB/table (.sql/.db/.sqlite), a config/secret file (.env/.conf/.pem/.key),
-        an archive (.zip/.tar/.gz), a keystore (.kdbx/.p12/.pfx), etc. Redact real
-        secrets/PII to CANARY markers first; these are served download-only.
-    Small redacted proof (a token, N row counts) still goes INLINE in the
-    finding's extracted_data. Data-handling: CANARY / marker data only, never
-    real user PII; redact secrets before saving.
+        an archive (.zip/.tar/.gz), a keystore (.kdbx/.p12/.pfx), etc. Store it
+        RAW in the dashboard; provider egress tokenizes provider-bound copies.
+        These files are served download-only and the dashboard is access-gated.
+    Small raw proof (a token, N row counts) still goes INLINE in the
+    finding's extracted_data. Do NOT manually replace values with <redacted>/***;
+    preserve __BTNG_SEC_...__ tokens exactly. Never exfiltrate real user PII to a
+    provider or third party.
 
     Args:
         campaign_id: Campaign ID from dashboard_init_campaign().
@@ -1121,8 +1141,9 @@ def dashboard_record_access(
         campaign_id: Campaign ID from dashboard_init_campaign().
         kind: one of credential, token, session, cookie, api_key, secret, hash,
               shell, rce, host, service_account, key, url, endpoint.
-        value: the foothold itself — REDACTED / canary marker + enough to prove it
-               (e.g. "admin JWT eyJ...<redacted>", "svc_deploy : S3cr<redacted>").
+        value: the RAW foothold value (provider egress tokenizes it; the MCP tool
+               layer detokenizes before execution/storage). Preserve any
+               __BTNG_SEC_...__ token exactly; do not replace with <redacted>/***.
         obtained_from: how/where you got it (endpoint, finding, technique).
         scope: what it grants access to (host/app/tenant/role).
         usable_for: the NEXT step it enables (e.g. "authenticated /admin dump",
@@ -1186,6 +1207,169 @@ def dashboard_next_moves(campaign_id: str) -> Dict[str, Any]:
     """
     from api.live_push import next_moves
     return next_moves(campaign_id=campaign_id)
+
+
+# ============================================================================
+# CAMPAIGN BLACKBOARD (Phase 2A: facts / intents / hints, Cairn-style)
+#
+# Advisory work graph, NOT a second evidence store. Findings still go through
+# dashboard_push_finding (E1); finalization still goes through E2. Intents use a
+# lease + generation so two specialists cannot silently work the same objective
+# and a stale worker cannot complete a re-leased one.
+# ============================================================================
+
+def _blackboard():
+    from api.blackboard import BLACKBOARD
+    return BLACKBOARD
+
+
+@mcp.tool()
+def dashboard_blackboard_snapshot(campaign_id: str) -> Dict[str, Any]:
+    """Read the campaign's durable work graph: facts, open intents, hints.
+
+    Call this before dispatching a wave and before finalizing. Facts are
+    projected deterministically from the existing finding/infrastructure/access
+    stores (safe summaries — never raw credentials/tokens) plus any explicit
+    facts. The blackboard is ADVISORY: it never replaces the evidence gate (E1)
+    or the coverage gate (E2), and it never changes campaign status.
+
+    Args:
+        campaign_id: Campaign ID from dashboard_init_campaign().
+
+    Returns: {counts, open_intents, intents, facts, hints, lease_warnings,
+              next_actions}. `open_intents` is ordered by priority; claim one
+              before dispatching its specialist.
+    """
+    try:
+        return _blackboard().snapshot(campaign_id)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def dashboard_blackboard_add_fact(campaign_id: str, kind: str, key: str,
+                                  value: Dict[str, Any],
+                                  confidence: str = "suspected") -> Dict[str, Any]:
+    """Record a compact, factual observation (deduped by kind + key).
+
+    Use this for coordination facts ("service X exposes Y", "credential class Z
+    works on host H"), NOT for evidence. Evidence belongs in
+    dashboard_push_finding / dashboard_save_artifact. Keep values small and do
+    NOT put raw passwords, tokens, cookies, or PII here; store a reference
+    instead. confidence is "suspected" or "confirmed".
+
+    Args:
+        campaign_id: Campaign ID.
+        kind: Short category (asset/service/finding/access/constraint/observation).
+        key: Stable key within the kind (e.g. host:port or finding id).
+        value: Small JSON object with the summary.
+        confidence: "suspected" (default) or "confirmed".
+    """
+    try:
+        fact = _blackboard().add_fact(
+            campaign_id, kind=kind, key=key, value=value, confidence=confidence
+        )
+        return {"ok": True, "fact": fact}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def dashboard_blackboard_add_hint(campaign_id: str, text: str,
+                                  source: str = "operator") -> Dict[str, Any]:
+    """Add a short operator/planner hint to the campaign blackboard.
+
+    Hints are context, not authorization: they never expand scope or override
+    the RoE. Bounded and deduped by text.
+    """
+    try:
+        hint = _blackboard().add_hint(campaign_id, text=text, source=source)
+        return {"ok": True, "hint": hint}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def dashboard_blackboard_propose_intent(campaign_id: str, title: str,
+                                        objective: str = "", plane: str = "",
+                                        specialist: str = "", priority: int = 3,
+                                        depends_on: str = "",
+                                        evidence_gap: str = "") -> Dict[str, Any]:
+    """Propose a bounded work item (intent) for the campaign.
+
+    Deduped by title + plane + specialist + objective: proposing the same work
+    twice returns the existing open intent. Use depends_on as a comma-separated
+    list of intent ids. Priority 1 (highest) .. 5 (lowest). Keep the plan small
+    (<= 8 intents per wave); the blackboard is a coordination aid, not a second
+    planner.
+    """
+    try:
+        intent = _blackboard().propose_intent(
+            campaign_id, title=title, objective=objective, plane=plane,
+            specialist=specialist, priority=priority, depends_on=depends_on,
+            evidence_gap=evidence_gap,
+        )
+        return {"ok": True, "intent": intent}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def dashboard_blackboard_claim_intent(campaign_id: str, intent_id: str,
+                                      owner: str, lease_seconds: int = 900) -> Dict[str, Any]:
+    """Lease an open intent before dispatching its specialist.
+
+    Returns a generation number. Pass BOTH owner and generation to
+    dashboard_blackboard_finish_intent; a stale generation is rejected, so a
+    replaced worker cannot complete someone else's lease. If the intent is
+    leased by another owner, pick another open intent (do not wait/poll).
+    """
+    try:
+        return _blackboard().claim_intent(
+            campaign_id, intent_id=intent_id, owner=owner, lease_seconds=lease_seconds
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def dashboard_blackboard_finish_intent(campaign_id: str, intent_id: str,
+                                       owner: str, generation: int,
+                                       status: str = "done", outcome: str = "",
+                                       fact_id: str = "") -> Dict[str, Any]:
+    """Close or release an intent with lease fencing.
+
+    status: done | blocked | abandoned | released. `released` returns the intent
+    to the open pool. Include a one-line outcome and, for done, the id of the
+    fact that records the result. Never use this to push a finding.
+    """
+    try:
+        return _blackboard().finish_intent(
+            campaign_id, intent_id=intent_id, owner=owner, generation=generation,
+            status=status, outcome=outcome, fact_id=fact_id,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@mcp.tool()
+def dashboard_blackboard_seed_intents(campaign_id: str, max_intents: int = 8) -> Dict[str, Any]:
+    """Seed intents from dashboard_next_moves dispatch directives (deterministic).
+
+    This is the low-friction way to populate the blackboard: it reads the live
+    composition/exploitation directives and creates deduped intents (<= 8).
+    Call it once after recon/planning or after a material change; do not poll.
+    """
+    try:
+        from api.live_push import next_moves
+        moves = next_moves(campaign_id)
+        if not isinstance(moves, dict) or moves.get("error"):
+            return {"ok": False, "error": (moves or {}).get("error", "next_moves failed")}
+        directives = moves.get("dispatch_directives") or []
+        result = _blackboard().seed_intents(campaign_id, directives, max_intents=max_intents)
+        return {"ok": True, "directives_seen": len(directives), **result}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 @mcp.tool()

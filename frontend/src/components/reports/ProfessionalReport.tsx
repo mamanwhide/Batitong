@@ -541,7 +541,7 @@ export function ProfessionalReport({
                     {campaign.coverage.planes_examined?.length
                       ? campaign.coverage.planes_examined.join(", ") : "n/a"}
                     {typeof campaign.coverage.coverage_pct === "number"
-                      ? ` (${campaign.coverage.coverage_pct}% breadth)` : ""}
+                      ? ` (${campaign.coverage.coverage_pct}% of discovered planes; breadth only)` : ""}
                   </td>
                 </tr>
                 {!!campaign.coverage.breadth_gaps?.length && (
@@ -554,6 +554,22 @@ export function ProfessionalReport({
                   <tr>
                     <th>Memory gaps (proven in prior runs)</th>
                     <td className="btng-mono">{campaign.coverage.memory_breadth_gaps.join(", ")}</td>
+                  </tr>
+                )}
+                {!!campaign.coverage.memory_finding_gaps?.length && (
+                  <tr>
+                    <th>Prior high/critical findings not re-verified</th>
+                    <td>
+                      {campaign.coverage.memory_finding_gaps
+                        .map((g) =>
+                          [g.severity ? `[${g.severity}]` : "", g.title, g.endpoint,
+                            g.prior_status ? `prior: ${g.prior_status}` : "",
+                            g.current_status ? `now: ${g.current_status}` : "",
+                            g.missing_recipe].filter(Boolean).join(" — "),
+                        )
+                        .filter(Boolean)
+                        .join("; ")}
+                    </td>
                   </tr>
                 )}
                 {!!campaign.coverage.depth_gaps?.length && (

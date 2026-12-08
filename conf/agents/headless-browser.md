@@ -63,10 +63,10 @@ For any XSS the orchestrator (or web-xss skill) hands you:
        status = "exploited",                      # execution + impact demonstrated
        screenshots = art["url"],                  # the SERVED url (renders as <img>)
        extracted_data = "injected JS executed; captured cookie length=NN, "
-                        "HttpOnly=absent",         # small redacted proof, INLINE
+                        "HttpOnly=absent",         # small raw proof, INLINE
        evidence_logs = <Playwright trace: dialog/beacon/marker observed>,
        raw_request = <store request>, raw_response = <render request>, ...)
-   For a LARGE redacted dump/listing, save it too — dashboard_save_artifact(
+   For a LARGE raw dump/listing, save it too — dashboard_save_artifact(
      kind="extraction", filename="dump.txt", content_b64=...) — and reference the
      returned url instead of pasting bulk data. CANARY/marker data only, never real PII.
    Without the screenshot + observed-execution artifact the server gate will

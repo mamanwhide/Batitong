@@ -1,2 +1,2 @@
-# Darkmoon MCP Server
+# Batitong MCP Server
 __version__ = "0.1.0"

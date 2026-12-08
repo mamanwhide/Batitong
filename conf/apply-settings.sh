@@ -52,6 +52,43 @@ OPENCODE_LOCAL_BASE_URL="${OPENCODE_LOCAL_BASE_URL:-}"
 OPENCODE_LOCAL_MODEL="${OPENCODE_LOCAL_MODEL:-}"
 OPENCODE_LOCAL_API_KEY="${OPENCODE_LOCAL_API_KEY:-}"
 
+# Plane A provider isolation guard. A global proxy in this container would also
+# route non-Zen providers (DeepSeek, etc.) through the Zen pool; those must stay
+# direct. Warn loudly so a stale .opencode.env cannot silently regress.
+if [ -n "${HTTP_PROXY:-}${HTTPS_PROXY:-}${ALL_PROXY:-}${http_proxy:-}${https_proxy:-}${all_proxy:-}" ]; then
+  log "WARNING: global HTTP(S)_PROXY detected; non-Zen providers will inherit it. Plane A expects them direct."
+fi
+
+#######################################
+# LLM egress redaction gateway (non-Zen providers)
+#
+# The dashboard stores RAW evidence. Provider-bound bodies are tokenized by
+# this loopback gateway (and by the Zen forwarder). Start it BEFORE generating
+# the provider block; if it cannot become healthy, keep external providers
+# DIRECT and log a loud warning so a gateway bug cannot brick campaigns.
+#######################################
+LLM_REDACT_GATEWAY="${BATITONG_LLM_REDACT_GATEWAY:-1}"
+LLM_GATEWAY_PORT="${BATITONG_LLM_GATEWAY_PORT:-18888}"
+LLM_GATEWAY_CONFIG="${BATITONG_LLM_GATEWAY_CONFIG:-/opt/batitong/mcp/server/data/llm_egress_providers.json}"
+REDACT_WRAP_PROVIDERS=0
+if [ "$LLM_REDACT_GATEWAY" = "1" ] && [ -f /root/conf/llm-egress-gateway.js ] && command -v /usr/local/bin/opencode >/dev/null 2>&1; then
+  BUN_BE_BUN=1 nohup /usr/local/bin/opencode /root/conf/llm-egress-gateway.js \
+    >>/var/log/llm-egress-gateway.log 2>&1 &
+  disown || true
+  for _ in $(seq 1 20); do
+    if curl -fsS --max-time 1 "http://127.0.0.1:${LLM_GATEWAY_PORT}/__health" >/dev/null 2>&1; then
+      REDACT_WRAP_PROVIDERS=1
+      break
+    fi
+    sleep 0.15
+  done
+  if [ "$REDACT_WRAP_PROVIDERS" = "1" ]; then
+    log "LLM egress redaction gateway: ready on :${LLM_GATEWAY_PORT}"
+  else
+    log "WARNING: LLM egress redaction gateway unhealthy; external providers stay DIRECT (unredacted) for this boot."
+  fi
+fi
+
 #######################################
 # Decide model strategy
 # Priority: local-llm > explicit opencode/* pin > history-ranked opencode/*
@@ -76,7 +113,9 @@ else
   # Default zero-cost substrate: live `opencode/*` models verified against the
   # live Zen catalog when reachable, ranked by the E4 adaptive routing store
   # (`mcp/data/model_stats.json`, 'global' bucket), defaulting to `opencode/big-pickle`.
-  _ROSTER="$(timeout 15 /usr/local/bin/opencode models opencode 2>/dev/null | tr -d ' \t\r' | grep -iE '^opencode/[a-z0-9._-]+$' || true)"
+  # --pure bypasses external plugins: with a plugin present, `opencode models`
+  # hangs in v1.18.35 and the boot-time model roster would silently fall back.
+  _ROSTER="$(timeout 15 /usr/local/bin/opencode --pure models opencode 2>/dev/null | tr -d ' \t\r' | grep -iE '^opencode/[a-z0-9._-]+$' || true)"
   FINAL_MODEL="$(
     OC_ROSTER="$_ROSTER" \
     OC_STATS="${DM_MODEL_STATS:-/opt/batitong/mcp/server/data/model_stats.json}" \
@@ -195,9 +234,17 @@ PROVIDER_BLOCK=$(
   OPENCODE_LOCAL_MODEL="${OPENCODE_LOCAL_MODEL:-}" \
   OPENCODE_LOCAL_API_KEY="${OPENCODE_LOCAL_API_KEY:-}" \
   PROVIDERS_FILE="$OPENCODE_CONFIG_DIR/model-providers.json" \
+  REDACT_WRAP_PROVIDERS="$REDACT_WRAP_PROVIDERS" \
+  LLM_GATEWAY_PORT="$LLM_GATEWAY_PORT" \
+  LLM_GATEWAY_CONFIG="$LLM_GATEWAY_CONFIG" \
   python3 <<'PY'
 import json, os, re
 providers = {}
+gateway_map = {}
+_wrap = os.environ.get("REDACT_WRAP_PROVIDERS") == "1"
+_gw_port = os.environ.get("LLM_GATEWAY_PORT", "18888")
+_gw_cfg = os.environ.get("LLM_GATEWAY_CONFIG", "")
+_local_base = re.compile(r"^https?://(?:localhost|127\.0\.0\.1|\[::1\])(?::|/|$)", re.I)
 
 # 1) Local / Ollama OpenAI-compatible provider (from env)
 if os.environ.get("USE_LOCAL") == "true":
@@ -227,6 +274,11 @@ for p in (custom if isinstance(custom, list) else []):
     models = [str(m).strip() for m in (p.get("models") or []) if str(m).strip()]
     if not _ID.match(pid) or pid == "opencode" or not base or not models:
         continue
+    if _wrap and not _local_base.match(base):
+        # Provider-bound traffic goes through the loopback redaction gateway;
+        # the original base URL is stored in the gateway's 0600 map.
+        gateway_map[pid] = base
+        base = f"http://127.0.0.1:{_gw_port}/p/{pid}"
     opts = {"baseURL": base}
     if p.get("apiKey"):
         opts["apiKey"] = str(p["apiKey"])
@@ -248,6 +300,20 @@ for p in (custom if isinstance(custom, list) else []):
 providers.setdefault("opencode", {}).setdefault("options", {})["baseURL"] = (
     "http://127.0.0.1:" + os.environ.get("BATITONG_ZEN_FORWARDER_PORT", "18885")
 )
+
+# Persist the original upstreams for the loopback redaction gateway. Always
+# write the file (empty when wrapping is disabled) so a stale mapping from a
+# previous boot cannot redirect traffic unexpectedly.
+if _gw_cfg:
+    try:
+        os.makedirs(os.path.dirname(_gw_cfg), exist_ok=True)
+        _tmp = _gw_cfg + ".tmp"
+        with open(_tmp, "w", encoding="utf-8") as _fh:
+            json.dump(gateway_map if _wrap else {}, _fh, indent=2)
+        os.chmod(_tmp, 0o600)
+        os.replace(_tmp, _gw_cfg)
+    except Exception:
+        pass
 
 if providers:
     body = json.dumps(providers, indent=2)
@@ -906,6 +972,11 @@ else:
     print("[mcp] no enabled MCP integrations to merge")
 PYEOF
 fi
+
+# The generated config can contain provider API keys (merged from
+# model-providers.json). Keep it owner-only; it is bind-mounted into the
+# container and never needs to be world-readable.
+chmod 600 "$OPENCODE_CONFIG_FILE" 2>/dev/null || true
 
 if [ -f /root/conf/egress-forwarder.py ] && command -v python3 >/dev/null 2>&1; then
   python3 /root/conf/egress-forwarder.py --daemon 2>/dev/null || true

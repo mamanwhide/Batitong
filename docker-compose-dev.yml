@@ -98,7 +98,9 @@ services:
       - /etc/resolv.conf:/run/host-resolv.conf:ro
       - ./conf/opencode-resolv.conf:/opt/batitong/opencode-resolv.conf:ro
       - ./conf/egress-forwarder.py:/root/conf/egress-forwarder.py:ro
+      - ./conf/redactor.js:/root/conf/redactor.js:ro
       - ./conf/zen-gateway-forwarder.js:/root/conf/zen-gateway-forwarder.js:ro
+      - ./conf/llm-egress-gateway.js:/root/conf/llm-egress-gateway.js:ro
       - ./conf/apply-settings.sh:/root/conf/apply-settings.sh:ro
       - ./batitong-settings:/root/.config/opencode/:rw
       - ./batitong-settings:/root/.local/share/opencode/:rw
@@ -113,6 +115,13 @@ services:
     environment:
       - TERM=xterm-256color
       - LANG=C.UTF-8
+      # Phase 2B blackboard settings. The optional dispatch-gate plugin is NOT
+      # mounted by default (OpenCode 1.18.35 plugin-loader hang); reserved for a
+      # future compatible release. MCP-layer lease fencing is active regardless.
+      - BATITONG_BLACKBOARD_ENFORCE=${BATITONG_BLACKBOARD_ENFORCE:-1}
+      - BATITONG_BLACKBOARD_STRICT=${BATITONG_BLACKBOARD_STRICT:-0}
+      - BATITONG_BLACKBOARD_DIR=/opt/batitong/mcp/server/data/blackboard
+      - BATITONG_BLACKBOARD_DISPATCH_TTL_S=${BATITONG_BLACKBOARD_DISPATCH_TTL_S:-7200}
 
     healthcheck:
       test: ["CMD-SHELL", "/usr/local/bin/opencode --version | grep -qx '1.18.35' && test -s /root/.config/opencode/opencode.json"]
@@ -146,6 +155,14 @@ services:
       - BATITONG_PROXY_URL=${BATITONG_PROXY_URL:-}
       - BATITONG_PROXY_POOL=${BATITONG_PROXY_POOL:-}
       - BATITONG_AUTO_PROXY_POOL=${BATITONG_AUTO_PROXY_POOL:-true}
+      # Phase 1 campaign runtime (defaults preserve today's behavior).
+      - BATITONG_RUNTIME_MAX_ACTIVE=${BATITONG_RUNTIME_MAX_ACTIVE:-1}
+      - BATITONG_RUNTIME_MAX_PER_PROVIDER=${BATITONG_RUNTIME_MAX_PER_PROVIDER:-1}
+      - BATITONG_RUNTIME_MAX_ATTEMPTS=${BATITONG_RUNTIME_MAX_ATTEMPTS:-3}
+      - BATITONG_RUNTIME_TICK_S=${BATITONG_RUNTIME_TICK_S:-5}
+      - BATITONG_RUNTIME_AUTO_RETEST=${BATITONG_RUNTIME_AUTO_RETEST:-}
+      - BATITONG_RUNTIME_AUTO_RETEST_DELAY_S=${BATITONG_RUNTIME_AUTO_RETEST_DELAY_S:-900}
+      - BATITONG_RUNTIME_AUTO_RETEST_MAX_PER_DAY=${BATITONG_RUNTIME_AUTO_RETEST_MAX_PER_DAY:-2}
     volumes:
       # App code + live JSON data directory (read at /app/mcp/data).
       - ./:/app

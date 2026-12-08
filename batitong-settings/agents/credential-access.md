@@ -237,5 +237,5 @@ OUTPUT / ROUTING
 - Cloud secret/token → route to `cloud-k8s` skill for privilege analysis.
 - Always push each credential type as a separate `dashboard_push_finding`:
     category="credential_access", mitre_attack_id="T1003" (or T1558/T1552),
-    raw_response=<hash or redacted plaintext proof>.
+    raw_response=<hash or raw proof>.
 ================================================================================

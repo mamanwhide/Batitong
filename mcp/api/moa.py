@@ -74,8 +74,9 @@ _MOA_EXCLUDED_MODELS = {
 def _free_models() -> List[str]:
     """Return the currently-available free zen models, deepseek-v4.1-flash-free first."""
     try:
+        # --pure avoids the OpenCode plugin loader (which can hang `models`).
         out = subprocess.run(
-            [_OPENCODE_BIN, "models", "opencode"],
+            [_OPENCODE_BIN, "--pure", "models", "opencode"],
             capture_output=True, text=True, timeout=_MODELS_TIMEOUT,
         )
     except Exception:

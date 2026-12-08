@@ -5,7 +5,7 @@ from src.models.common import HealthStatus
 
 class HealthChecker:
     """
-    Comprehensive health check system for Darkmoon toolbox.
+    Comprehensive health check system for Batitong toolbox.
     Monitors container status, tool availability, and resource usage.
     """
 

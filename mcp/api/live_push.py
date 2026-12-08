@@ -1,5 +1,5 @@
 """
-Darkmoon Dashboard — Live Push Module
+Batitong Dashboard — Live Push Module
 
 Provides real-time incremental data push during a pentest campaign.
 The LLM calls these functions via MCP tools as it discovers things.
@@ -14,6 +14,7 @@ Each call writes JSON to disk immediately so the API serves fresh data.
 """
 
 import base64
+import json
 import math
 import re
 import sqlite3
@@ -178,6 +179,9 @@ def _normalize_port_entry(port: Any) -> Dict[str, Any]:
             "service": port.get("service") or port.get("name") or "",
             "product": port.get("product") or "",
             "version": port.get("version") or "",
+            # Optional: a service node on a subdomain must not be collapsed onto
+            # the apex target as a duplicate 443 entry.
+            "host": str(port.get("host") or "").strip().lower(),
         }
 
     return {
@@ -186,6 +190,7 @@ def _normalize_port_entry(port: Any) -> Dict[str, Any]:
         "service": "",
         "product": "",
         "version": "",
+        "host": "",
     }
 
 
@@ -297,6 +302,7 @@ def _merge_unique_ports(existing_ports: Optional[List[Dict[str, Any]]], new_port
         for port in source if isinstance(source, list) else []:
             normalized = _normalize_port_entry(port)
             key = (
+                normalized.get("host"),
                 normalized.get("port"),
                 normalized.get("protocol"),
                 normalized.get("service"),
@@ -348,11 +354,29 @@ def _sync_target_metadata_from_node(campaign: Dict[str, Any], node: Dict[str, An
                 "service": node.get("service") or node.get("label") or "",
                 "product": node.get("product") or "",
                 "version": node.get("version") or "",
+                "host": node.get("host") or "",
             }],
         )
         if merged_ports != target.get("ports", []):
             target["ports"] = merged_ports
             updated = True
+        # A service node often carries the stack fingerprint in `technology`
+        # (e.g. "Next.js", "Go (REST API)", "nginx"). It used to be ignored
+        # unless the agent also pushed a separate node_type=technology node,
+        # leaving target.technologies empty and the coverage oracle blind.
+        tech_value = str(node.get("technology") or "").strip()
+        if tech_value:
+            merged_techs = _merge_unique_technologies(
+                target.get("technologies"),
+                [{
+                    "name": tech_value,
+                    "version": node.get("version") or "",
+                    "category": node.get("category") or "technology",
+                }],
+            )
+            if merged_techs != target.get("technologies", []):
+                target["technologies"] = merged_techs
+                updated = True
 
     elif node_type == "technology":
         merged_techs = _merge_unique_technologies(
@@ -561,7 +585,11 @@ def _roe_for_mode(mode: str) -> Dict[str, Any]:
         "require_canary_data": True,          # never exfiltrate real PII — use markers
         "require_cleanup": mode in ("redteam", "bugbounty"),  # remove any post-ex artifacts
         "require_audit_log": True,
-        "destructive_actions": "forbidden",    # always require explicit confirmation
+        # Pentest/bugbounty never authorize destructive actions; redteam may use
+        # them only with explicit written authorization (matches the mode prompt).
+        "destructive_actions": (
+            "requires_explicit_written_authorization" if mode == "redteam" else "forbidden"
+        ),
     }
     if mode == "redteam":
         base["notes"] = (
@@ -880,6 +908,31 @@ def _response_shows_access_failure(finding: Dict[str, Any]) -> bool:
     return bool(_ACCESS_FAILURE_RE.search(str(ev.get("raw_response") or "")))
 
 
+def _prior_critical_for(campaign: Dict[str, Any],
+                        finding: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return the prior CRITICAL finding with the same root-cause signature."""
+    prior = campaign.get("prior_intel") or {}
+    if not isinstance(prior, dict):
+        return None
+    try:
+        cur_keys = set(_finding_dedup_keys(finding))
+    except Exception:
+        return None
+    if not cur_keys:
+        return None
+    for pf in prior.get("known_findings") or []:
+        if not isinstance(pf, dict):
+            continue
+        if str(pf.get("severity") or "").strip().lower() != "critical":
+            continue
+        try:
+            if cur_keys & set(_finding_dedup_keys(pf)):
+                return pf
+        except Exception:
+            continue
+    return None
+
+
 def _qualify_finding(
     campaign: Dict[str, Any],
     finding: Dict[str, Any],
@@ -1113,6 +1166,35 @@ def _qualify_finding(
             except (TypeError, ValueError):
                 finding["cvss_score"] = 3.9
 
+    # 8) CROSS-RUN SEVERITY FLOOR. The same root cause was a CRITICAL in an
+    #    earlier run with a validated exploit, and it was re-exploited this run.
+    #    An executor must not silently re-score it lower (2026-12-08: the
+    #    CVE-2025-29927 data disclosure came back as HIGH/7.5 even though it
+    #    returned live merchant POS data). A deliberate downgrade requires an
+    #    explicit `severity_override_reason` on the finding.
+    if _STATUS_RANK[status] >= _STATUS_RANK["exploited"]:
+        sev_now = str(finding.get("severity") or "").strip().lower()
+        if _SEV_ORDER.get(sev_now, 9) > _SEV_ORDER["critical"]:
+            prior_crit = _prior_critical_for(campaign, finding)
+            if prior_crit:
+                override = str(finding.get("severity_override_reason") or "").strip()
+                if override:
+                    finding["severity_floor_waived"] = override
+                    warnings.append(
+                        f"prior CRITICAL severity downgrade explicitly overridden: {override}"
+                    )
+                else:
+                    finding["severity"] = "critical"
+                    finding["severity_floor_applied"] = "prior_cross_run_critical"
+                    finding["prior_severity"] = "critical"
+                    finding["prior_critical_title"] = prior_crit.get("title", "")
+                    warnings.append(
+                        f"severity '{sev_now}' raised to 'critical': the same root cause "
+                        "was a prior CRITICAL with a validated exploit and it was "
+                        "re-exploited this run. A critical impact may only be downgraded "
+                        "with an explicit severity_override_reason."
+                    )
+
     finding["status"] = status
     finding["qualification"] = {
         "claimed_status": claimed,
@@ -1224,7 +1306,7 @@ def init_live_campaign(
     session_id: str,
     target_host: str,
     target_ip: str,
-    project_name: str = "Darkmoon Assessment",
+    project_name: str = "Batitong Assessment",
     project_id: Optional[str] = None,
     target_id: Optional[str] = None,
     methodology: str = "ISO 27001 / NIST SP 800-115 / MITRE ATT&CK",
@@ -1285,10 +1367,21 @@ def init_live_campaign(
         else:
             project_id = f"proj_{uuid.uuid4().hex[:6]}"
 
+    # A project is per TARGET, not per engagement mode. Never let the default
+    # placeholder leak into the dashboard: derive a neutral target-based name.
+    # Existing custom names (including operator-chosen ones) are never renamed.
+    resolved_project_name = str(project_name or "").strip()
+    if (not resolved_project_name
+            or resolved_project_name == "Batitong Assessment"):
+        resolved_project_name = f"{target_host or target_ip or target_id} Assessment"
+
     existing_project = load_project(project_id)
     if existing_project:
-        # NEVER overwrite an existing project name — sub-agents must not rename
-        # the project created by the orchestrator.
+        # NEVER overwrite an existing CUSTOM project name — sub-agents must not
+        # rename the project created by the orchestrator. Only a placeholder is
+        # replaced with the neutral target-derived name.
+        if str(existing_project.get("name") or "").strip() in ("", "Batitong Assessment"):
+            existing_project["name"] = resolved_project_name
         existing_project["target_id"] = target_id
         existing_project.setdefault("description", f"Assessment on {target_host}")
         existing_project.setdefault("tags", [])
@@ -1296,7 +1389,7 @@ def init_live_campaign(
     else:
         save_project({
             "id": project_id,
-            "name": project_name,
+            "name": resolved_project_name,
             "description": f"Assessment on {target_host}",
             "created_at": now,
             "target_id": target_id,
@@ -1483,10 +1576,41 @@ def _finding_endpoint_path(finding: Dict[str, Any]) -> "tuple[str, str]":
         or finding.get("location")
         or ""
     ).strip().lower()
+    # Agents sometimes append "(and /api/...)" or a comma-separated list to the
+    # endpoint. Normalize to the first concrete URL/path so the same root cause
+    # is not split into several endpoints (and a weaker duplicate cannot bypass
+    # dedupe/memory matching).
+    endpoint = re.split(r"[\s,;]+", endpoint, maxsplit=1)[0]
     ep = re.sub(r"^https?://", "", endpoint)           # drop scheme
     ep = ep.split("?", 1)[0].split("#", 1)[0]          # drop query/fragment
     path = ep[ep.index("/"):].strip("/") if "/" in ep else ""  # host-less path
     return endpoint, path
+
+
+_FINDING_CATEGORY_ALIASES = {
+    "cors": "cors_misconfiguration",
+    "cors_misconfig": "cors_misconfiguration",
+    "cors_misconfiguration": "cors_misconfiguration",
+    "auth-bypass": "auth_bypass",
+    "broken-access-control": "broken_access_control",
+    "sql-injection": "sql_injection",
+    "info_disclosure": "information_disclosure",
+    "information-disclosure": "information_disclosure",
+    "rate_limit": "missing_rate_limiting",
+    "missing_rate_limit": "missing_rate_limiting",
+    "missing_rate_limiting": "missing_rate_limiting",
+}
+
+
+def _canonical_category(value: Any) -> str:
+    """Normalize finding categories used by dedupe/coverage.
+
+    Agents legitimately use aliases (`cors` vs `cors_misconfiguration`); treating
+    them as different root causes produced duplicate CORS findings and hid a
+    depth gap from the coverage oracle (2026-12-07 merchant campaign).
+    """
+    cat = str(value or "").strip().lower()
+    return _FINDING_CATEGORY_ALIASES.get(cat, cat)
 
 
 def _finding_dedup_keys(finding: Dict[str, Any]) -> List[str]:
@@ -1500,13 +1624,30 @@ def _finding_dedup_keys(finding: Dict[str, Any]) -> List[str]:
     New-wins upsert on ANY match preserves the verifier's in-place downgrade
     (it re-pushes with the SAME title+endpoint)."""
     endpoint, path = _finding_endpoint_path(finding)
-    category = str(finding.get("category") or "").strip().lower()
+    category = _canonical_category(finding.get("category"))
     keys: List[str] = []
     if category and path:
         keys.append(f"cat:{category}|path:{path}")
     nt = _finding_norm_title(finding)
+    epkey = _norm_endpoint_key(endpoint) or path
     if len(nt) >= 12:
         keys.append(f"title:{nt}|cat:{category}")
+        # Same root cause reported under two category aliases on the same endpoint
+        # (e.g. auth_bypass vs access_control_bypass for the same CVE). Use the
+        # host-aware endpoint so an identical title/path on another host does not
+        # collapse two real findings into one.
+        if epkey:
+            keys.append(f"title:{nt}|ep:{epkey}")
+    # A CVE id + endpoint is the most stable root-cause identity across title
+    # rewordings and category aliases (e.g. "authorization bypass" vs
+    # "authentication bypass" for the same CVE-2025-29927 finding).
+    cve_m = re.search(
+        r"CVE-\d{4}-\d{4,}",
+        f"{finding.get('title') or ''} {finding.get('cve') or ''}",
+        re.IGNORECASE,
+    )
+    if cve_m and epkey:
+        keys.append(f"cve:{cve_m.group(0).lower()}|ep:{epkey}")
     if not keys:
         t2 = re.sub(r"\s+[—-]\s+.*$", "", nt)          # reword-tolerant fallback
         keys.append(f"{t2}|{path or endpoint}")
@@ -1514,9 +1655,53 @@ def _finding_dedup_keys(finding: Dict[str, Any]) -> List[str]:
 
 
 def _finding_dedup_key(finding: Dict[str, Any]) -> str:
-    """Primary (first) signature — used where a single stable key is needed
-    (e.g. cross-run intel aggregation)."""
-    return _finding_dedup_keys(finding)[0]
+    """Primary signature — used where a single stable key is needed (e.g.
+    cross-run intel aggregation). Prefer `cve:<id>|ep:<endpoint>` when present
+    so the same CVE reported under different categories is one memory record."""
+    keys = _finding_dedup_keys(finding)
+    for key in keys:
+        if key.startswith("cve:"):
+            return key
+    return keys[0]
+
+
+_REDACTION_PLACEHOLDER_RE = re.compile(r"<redacted>|\[redacted\]", re.IGNORECASE)
+_SECRET_PLACEHOLDER_RE = re.compile(
+    r"(?i)(?:client[_-]?secret|secret|password|passwd|api[_-]?key|access[_-]?token|"
+    r"refresh[_-]?token|auth[_-]?token|authorization|bearer|cookie|dsn|credential)"
+    r"[^\n\r]{0,80}?\*{3,}"
+)
+
+
+def _evidence_placeholder_fields(finding: Dict[str, Any]) -> List[str]:
+    """Fields where the AGENT substituted <redacted>/*** for raw evidence.
+
+    The provider already gets a `__BTNG_SEC_*__` token automatically; storing an
+    agent-written placeholder destroys the operator's raw-evidence detail. This
+    is deliberately scoped to evidence fields, not descriptions/titles, and `***`
+    is only flagged next to a secret-like key to avoid wildcard false positives.
+    """
+    ev = finding.get("evidence") if isinstance(finding.get("evidence"), dict) else {}
+    fields: List[str] = []
+    candidates: List[tuple] = []
+    for key in ("raw_request", "raw_response", "extracted_data", "commands",
+                "payloads", "logs", "explanation", "screenshots"):
+        if key in ev:
+            candidates.append((f"evidence.{key}", ev.get(key)))
+    for key in ("raw_request", "raw_response", "extracted_data",
+                "evidence_commands", "evidence_logs"):
+        if key in finding:
+            candidates.append((key, finding.get(key)))
+    for name, value in candidates:
+        if value in (None, "", [], {}):
+            continue
+        try:
+            text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            text = str(value)
+        if _REDACTION_PLACEHOLDER_RE.search(text) or _SECRET_PLACEHOLDER_RE.search(text):
+            fields.append(name)
+    return sorted(set(fields))
 
 
 def push_finding(
@@ -1563,6 +1748,28 @@ def push_finding(
     finding["project_id"] = campaign.get("project_id")
     finding["target_id"] = campaign.get("target_id")
     finding["severity"] = str(finding.get("severity", "info")).strip().lower()
+    finding["category"] = _canonical_category(finding.get("category"))
+
+    # Raw-evidence plane guard: reject AGENT-side masking. Provider redaction is
+    # automatic and uses opaque __BTNG_SEC_* tokens; dashboard storage must keep
+    # the real value. Do not silently store <redacted>/*** as "evidence".
+    placeholders = _evidence_placeholder_fields(finding)
+    if placeholders:
+        return {
+            "vuln_id": finding.get("id", ""),
+            "campaign_id": campaign_id,
+            "status": "rejected",
+            "reason": "raw_evidence_placeholder",
+            "placeholder_fields": placeholders,
+            "message": (
+                "Raw evidence contains an agent-side placeholder (<redacted> or "
+                "*** near a secret-like key). The dashboard is the raw-evidence "
+                "plane; the provider redactor runs automatically and the MCP layer "
+                "restores __BTNG_SEC_*__ tokens before storage. Re-capture the live "
+                "response and re-push the real value, or preserve the token exactly. "
+                "Never substitute <redacted>/*** yourself."
+            ),
+        }
 
     # Exploitation-Verification Gate — the server is the authority on STATUS.
     # A crash is not an exploit; confirmed/exploited require real evidence; and
@@ -1587,6 +1794,40 @@ def push_finding(
     for idx, existing in enumerate(vulns):
         if new_keys & set(_finding_dedup_keys(existing)):
             finding["id"] = existing.get("id", finding["id"])
+            # A weaker duplicate must not overwrite a stronger stored result.
+            # The 2026-12-08 incident: a low/suspected duplicate of the CVE was
+            # pushed after the high/confirmed finding and could have masked it.
+            # Only a verifier/tester (or an explicit verification_of) may apply a
+            # downgrade; everyone else keeps the stronger record.
+            old_status = _normalize_finding_status(existing.get("status"))
+            new_status = _normalize_finding_status(finding.get("status"))
+            old_rank = _STATUS_RANK.get(old_status, 0)
+            new_rank = _STATUS_RANK.get(new_status, 0)
+            old_sev = _SEV_ORDER.get(str(existing.get("severity") or "").lower(), 9)
+            new_sev = _SEV_ORDER.get(str(finding.get("severity") or "").lower(), 9)
+            agent = str(finding.get("discovered_by_agent") or "").strip().lower()
+            trusted_verifier = (
+                agent in {"verifier", "tester"}
+                or bool(finding.get("verification_of"))
+                or bool(finding.get("verifier"))
+            )
+            if (new_rank < old_rank or new_sev > old_sev) and not trusted_verifier:
+                return {
+                    "vuln_id": existing.get("id", finding.get("id", "")),
+                    "campaign_id": campaign_id,
+                    "total_findings": len(vulns),
+                    "status": "finding_pushed",
+                    "dedup_action": "kept_stronger",
+                    "final_status": old_status,
+                    "gate_warnings": [
+                        f"A weaker duplicate ({new_status}/{finding.get('severity')}) "
+                        f"was not allowed to overwrite the stored {old_status}/"
+                        f"{existing.get('severity')} result. Use a verifier/tester "
+                        "verdict (or verification_of) to downgrade it explicitly."
+                    ],
+                    "reattempt": None,
+                    "composition": None,
+                }
             for ts_field in ("created_at", "first_seen", "discovered_at"):
                 if existing.get(ts_field) and not finding.get(ts_field):
                     finding[ts_field] = existing[ts_field]
@@ -1666,6 +1907,24 @@ def push_finding(
         campaign["overall_risk"] = "low"
     else:
         campaign["overall_risk"] = "none"
+
+    # Attribution: findings already carry discovered_by_agent; roll it into the
+    # campaign's dispatch ledger so coverage/UI/report can show which specialists
+    # actually produced evidence (agents_dispatched used to stay empty).
+    agent = str(finding.get("discovered_by_agent") or "").strip()
+    if agent:
+        dispatched = campaign.get("agents_dispatched")
+        if not isinstance(dispatched, list):
+            dispatched = []
+        if not any(
+            isinstance(a, dict)
+            and str(a.get("agent") or a.get("name") or a.get("type") or "").strip().lower()
+            == agent.lower()
+            for a in dispatched
+        ):
+            dispatched.append({"agent": agent, "level": 1})
+        campaign["agents_dispatched"] = dispatched
+        campaign["cascade_depth"] = max(int(campaign.get("cascade_depth") or 0), 1)
 
     save_campaign(campaign)
 
@@ -1781,12 +2040,22 @@ def save_artifact(
 
     art_dir = ARTIFACTS_DIR / cid
     art_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        import os as _os
+        _os.chmod(art_dir, 0o700)
+    except OSError:
+        pass
     dest = art_dir / base
     if dest.exists():
         stem = base[:-(len(ext) + 1)] if ext else base
         base = f"{stem}_{uuid.uuid4().hex[:6]}.{ext}"
         dest = art_dir / base
     dest.write_bytes(raw)
+    try:
+        import os as _os
+        _os.chmod(dest, 0o600)
+    except OSError:
+        pass
 
     return {
         "url": f"/api/v1/artifacts/{cid}/{base}",
@@ -2219,8 +2488,10 @@ def _dispatch_directives(
 
 def next_moves(campaign_id: str) -> Dict[str, Any]:
     """The server's live 'what to do next' surface: composition opportunities +
-    open exploitation gaps + unused footholds. Read-only; turns the passive
-    coverage audit into concrete next actions for the orchestrator/planner."""
+    open exploitation gaps + unused footholds. Read-only over evidence/findings;
+    it may seed deduped, bounded coordination INTENTS into the blackboard (never
+    findings), so the work graph populates even if the orchestrator forgets to
+    call the explicit seed tool."""
     campaign = load_campaign(campaign_id)
     if not campaign:
         return {"error": f"Campaign {campaign_id} not found"}
@@ -2248,6 +2519,29 @@ def next_moves(campaign_id: str) -> Dict[str, Any]:
                       else _dispatch_directives(campaign, vulns, access, opps, exploitation_gaps))
     except Exception:
         directives = []
+    # Cross-run memory directive: a prior exploited/high finding that was not
+    # replayed with its exact recipe must be treated as the TOP next move, not
+    # silently replaced by a weaker same-endpoint finding.
+    for g in (cov.get("memory_finding_gaps") or []):
+        title = str(g.get("title") or "")
+        if not title:
+            continue
+        specialist = "nodejs" if "next.js" in title.lower() else ""
+        directives.insert(0, {
+            "kind": "reverify_prior",
+            "specialist": specialist,
+            "objective": (
+                f"Re-verify prior {g.get('severity','high')} finding '{title}' at "
+                f"{g.get('endpoint','')}. Replay the EXACT prior request recipe "
+                f"({g.get('missing_recipe') or 'same headers/query/body'}) before "
+                "downgrading it; a different route/header set is not a re-verification."
+            ),
+            "priority": 1,
+            "target_finding": title,
+            "prior_status": g.get("prior_status"),
+            "current_status": g.get("current_status"),
+            "missing_recipe": g.get("missing_recipe"),
+        })
     n = len(directives) + len(opps) + len(exploitation_gaps) + len(chain_gaps)
     if n == 0:
         summary = ("No open composition or exploitation moves detected — coverage looks "
@@ -2264,6 +2558,19 @@ def next_moves(campaign_id: str) -> Dict[str, Any]:
         or any(o.get("potential_severity") == "critical" for o in opps)
         or unused_footholds
     )
+    # Phase 2A safety net: make the blackboard populate even when the
+    # orchestrator forgets to call dashboard_blackboard_seed_intents. This is a
+    # deduped, bounded write of coordination intents (never findings), and the
+    # MCP server is the single writer. It makes the Blackboard tab useful on the
+    # very first next_moves call.
+    blackboard_intents: Dict[str, Any] = {}
+    if directives and _normalize_campaign_status(campaign.get("status")) == "running":
+        try:
+            from api.blackboard import BLACKBOARD
+            blackboard_intents = BLACKBOARD.seed_intents(
+                campaign_id, directives, max_intents=8)
+        except Exception:
+            blackboard_intents = {}
     return {
         "campaign_id": campaign_id,
         "dispatch_directives": directives,
@@ -2272,6 +2579,7 @@ def next_moves(campaign_id: str) -> Dict[str, Any]:
         "chain_gaps": chain_gaps,
         "unused_footholds": unused_footholds,
         "replan_recommended": replan_recommended,
+        "blackboard_intents": blackboard_intents,
         "summary": summary,
     }
 
@@ -2670,6 +2978,12 @@ _PLANE_KEYWORDS: Dict[str, tuple] = {
     "springboot":   ("spring boot", "spring", "actuator"),
     "laravel":      ("laravel",),
     "nodejs":       ("express", "node.js", "nodejs", "nestjs", "next.js", "nuxt"),
+    "react-spa":    ("react", "create react app", "react spa", "single-page",
+                     "single page app", "redux"),
+    "go-gin":       ("go/gin", "go (gin)", "golang", "gin rest", "gin api",
+                     "go rest api", "go (rest api)", "gin framework",
+                     "go-playground", "go validator", "go backend", "go struct"),
+    "nginx":        ("nginx",),
     "aspnet":       ("asp.net", "aspnet", "iis"),
     "flask-django": ("flask", "django"),
     "ruby-rails":   ("ruby on rails", "rails"),
@@ -2702,7 +3016,8 @@ _PLANE_KEYWORDS: Dict[str, tuple] = {
 _EXPLOITABLE_CATEGORIES = {
     "rce", "remote_code_execution", "sqli", "sql_injection", "nosqli",
     "command_injection", "ssrf", "idor", "broken_access_control",
-    "auth_bypass", "authentication_bypass", "authentication_misconfiguration",
+    "auth_bypass", "access_control_bypass", "authentication_bypass",
+    "authentication_misconfiguration",
     "jwt_algorithm_confusion", "cors_misconfiguration", "deserialization",
     "lfi", "rfi", "path_traversal", "ssti", "xxe", "file_upload",
     "open_redirect", "csrf", "prototype_pollution", "mass_assignment",
@@ -2724,7 +3039,7 @@ _NOT_EXPLOITABLE_VERDICTS = {
 _WEB_FRAMEWORK_PLANES = {
     "wordpress", "drupal", "joomla", "magento", "prestashop", "moodle",
     "springboot", "laravel", "nodejs", "aspnet", "flask-django", "ruby-rails",
-    "graphql",
+    "graphql", "react-spa", "go-gin", "nginx",
 }
 _MIN_WEB_VULN_CLASSES = 8
 _MIN_WEB_ENDPOINTS = 10
@@ -2736,9 +3051,20 @@ def _norm_endpoint_key(url: Any) -> str:
     s = str(url or "").strip().lower()
     if not s:
         return ""
+    s = re.split(r"[\s,;]+", s, maxsplit=1)[0]
     s = s.split("://", 1)[-1]
     s = s.split("?", 1)[0].split("#", 1)[0]
     return s.rstrip("/")
+
+
+def _endpoint_host(url: Any) -> str:
+    """Host portion of a finding endpoint (no scheme/port/path)."""
+    s = str(url or "").strip().lower()
+    if not s:
+        return ""
+    s = re.split(r"[\s,;]+", s, maxsplit=1)[0]
+    s = s.split("://", 1)[-1]
+    return s.split("/", 1)[0].split(":", 1)[0].strip()
 
 
 def _finding_has_evidence(v: Dict[str, Any]) -> bool:
@@ -2756,6 +3082,26 @@ def _finding_has_evidence(v: Dict[str, Any]) -> bool:
     return bool(v.get("screenshots") or ev.get("screenshots"))
 
 
+def _finding_plane_blob(v: Dict[str, Any]) -> str:
+    """Evidence-backed text used for breadth credit.
+
+    Includes the narrative/description plus the response headers and proof logs:
+    a `server: nginx` header or a `Gin/validator.v10` error body is real evidence
+    that the plane was exercised, even when the finding title is about CORS or
+    headers. Bounded to avoid scanning multi-megabyte bodies.
+    """
+    ev = v.get("evidence") if isinstance(v.get("evidence"), dict) else {}
+    return " ".join([
+        str(v.get(k, "")) for k in
+        ("category", "title", "plugin_or_component", "endpoint")
+    ] + [
+        str(v.get("description") or "")[:4000],
+        str(ev.get("explanation") or "")[:4000],
+        str(ev.get("raw_response") or "")[:3000],
+        str(ev.get("logs") or "")[:3000],
+    ])
+
+
 def _planes_from_text(text: str) -> List[str]:
     t = (text or "").lower()
     return [p for p, kws in _PLANE_KEYWORDS.items() if any(kw in t for kw in kws)]
@@ -2765,7 +3111,8 @@ def _planes_from_infra(nodes: List[Dict[str, Any]]) -> set:
     planes: set = set()
     for n in nodes or []:
         blob = " ".join(str(n.get(k, "")) for k in
-                        ("name", "label", "title", "service", "product", "category"))
+                        ("name", "label", "title", "service", "product", "category",
+                         "technology", "host"))
         planes.update(_planes_from_text(blob))
     return planes
 
@@ -2832,20 +3179,58 @@ def _aggregate_target_intel(target_id: str,
         for v in load_vulnerabilities(cid):
             sig = _finding_dedup_key(v)
             sev = str(v.get("severity") or "info").lower()
+            status = _normalize_finding_status(v.get("status"))
+            rank = _STATUS_RANK.get(status, 0)
+            ev = v.get("evidence") if isinstance(v.get("evidence"), dict) else {}
+            raw_request = str(ev.get("raw_request") or v.get("raw_request") or "")[:4000]
+            commands = ev.get("commands") or v.get("evidence_commands") or []
+            if isinstance(commands, str):
+                commands = [commands]
+            payloads = ev.get("payloads") or v.get("payloads") or []
+            if isinstance(payloads, str):
+                payloads = [payloads]
+            cdate = str(camp.get("date") or "")
             rec = finding_sigs.get(sig)
             if not rec:
                 finding_sigs[sig] = {
                     "title": v.get("title", ""),
                     "category": v.get("category", ""),
                     "severity": sev,
+                    "status": status,
+                    "max_status": status,
+                    "status_rank": rank,
+                    "latest_status": status,
+                    "latest_campaign": cid,
+                    "latest_date": cdate,
                     "endpoint": v.get("endpoint", ""),
                     "campaigns": [cid],
+                    "raw_request": raw_request,
+                    "evidence_commands": [str(c) for c in list(commands)[:20]],
+                    "payloads": [str(p) for p in list(payloads)[:20]],
                 }
             else:
                 if cid not in rec["campaigns"]:
                     rec["campaigns"].append(cid)
                 if _SEV_ORDER.get(sev, 9) < _SEV_ORDER.get(rec["severity"], 9):
                     rec["severity"] = sev
+                # Keep the STRONGEST proof as the reproduction recipe (the whole
+                # point of cross-run memory), plus the latest status separately.
+                if rank > int(rec.get("status_rank", 0)):
+                    rec["status"] = status
+                    rec["max_status"] = status
+                    rec["status_rank"] = rank
+                    # The strongest proof is the representative record: keep its
+                    # wording/category, not the first (possibly weaker) alias.
+                    rec["title"] = v.get("title", rec.get("title", ""))
+                    rec["category"] = v.get("category", rec.get("category", ""))
+                    rec["endpoint"] = v.get("endpoint", rec.get("endpoint", ""))
+                    rec["raw_request"] = raw_request or rec.get("raw_request", "")
+                    rec["evidence_commands"] = [str(c) for c in list(commands)[:20]]
+                    rec["payloads"] = [str(p) for p in list(payloads)[:20]]
+                if cdate > str(rec.get("latest_date") or ""):
+                    rec["latest_date"] = cdate
+                    rec["latest_campaign"] = cid
+                    rec["latest_status"] = status
 
     version_conflicts = {
         n: sorted(v) for n, v in tech_versions.items() if len(v) > 1
@@ -2887,6 +3272,43 @@ def get_target_intel(host: str = "", ip: str = "") -> Dict[str, Any]:
     return intel
 
 
+_RECIPE_HEADER_SKIP = {
+    "host", "user-agent", "accept", "accept-encoding", "accept-language",
+    "connection", "content-length", "content-type", "cache-control", "pragma",
+}
+
+
+def _recipe_requirements(raw_request: Any) -> "tuple[set, set]":
+    """Distinctive headers/query keys from a prior raw request."""
+    text = str(raw_request or "")
+    headers: set = set()
+    query: set = set()
+    for line in text.splitlines():
+        m = re.match(r"^([A-Za-z0-9-]+)\s*:\s*\S+", line)
+        if m:
+            h = m.group(1).lower()
+            if h not in _RECIPE_HEADER_SKIP:
+                headers.add(h)
+    first = text.splitlines()[0] if text.splitlines() else ""
+    for q in re.findall(r"[?&]([A-Za-z0-9_]+)=", first):
+        query.add(q.lower())
+    return headers, query
+
+
+def _recipe_replayed(prior: Dict[str, Any], current: Dict[str, Any]) -> bool:
+    """True when the current evidence actually replayed the prior request recipe.
+
+    A weaker route/payload is NOT a re-verification. For the 2026-12-08 CVE this
+    is what distinguishes `RSC: 1` + `_rsc=` (real data PoC) from a plain
+    `/dashboard` page fetch (307 HTML).
+    """
+    headers, query = _recipe_requirements(prior.get("raw_request") or "")
+    if not headers and not query:
+        return True
+    blob = json.dumps(current, ensure_ascii=False, default=str).lower()
+    return all(h in blob for h in headers) and all(q in blob for q in query)
+
+
 def compute_coverage(campaign: Dict[str, Any]) -> Dict[str, Any]:
     """Deterministic breadth + depth completeness audit for a campaign."""
     from api.json_storage import (
@@ -2926,22 +3348,114 @@ def compute_coverage(campaign: Dict[str, Any]) -> Dict[str, Any]:
     for v in vulns:
         if not _finding_has_evidence(v):
             continue
-        blob = " ".join(str(v.get(k, "")) for k in
-                        ("category", "title", "plugin_or_component", "endpoint"))
-        examined.update(_planes_from_text(blob))
+        examined.update(_planes_from_text(_finding_plane_blob(v)))
     for plane in discovered:
         if any(kw in dispatched_blob for kw in _PLANE_KEYWORDS.get(plane, (plane,))):
             examined.add(plane)
+
+    # Host-aware credit: an evidence-backed finding on host H proves the planes
+    # that infra/technology nodes attribute to H were examined, even when the
+    # finding's own category/title never says "React"/"Go"/"nginx". Without
+    # this, a heavily-tested SPA/API target scored 0% breadth because its
+    # findings were about CORS/credentials, not the stack name.
+    host_planes: Dict[str, set] = {}
+    for n in nodes:
+        hv = str(n.get("host") or "").strip().lower()
+        if hv:
+            host_planes.setdefault(hv, set()).update(_planes_from_infra([n]))
+    for v in vulns:
+        if not _finding_has_evidence(v):
+            continue
+        hv = _endpoint_host(v.get("endpoint") or v.get("url") or "")
+        if hv and hv in host_planes:
+            examined.update(host_planes[hv])
 
     breadth_gaps = sorted(discovered - examined)
     prior = campaign.get("prior_intel") or {}
     prior_planes = set(prior.get("planes") or [])
     memory_gaps = sorted(prior_planes - discovered)
 
+    # Cross-run FINDING memory. Plane-level memory is not enough: a prior HIGH/
+    # CRITICAL finding can be silently "forgotten" when a later run tests a
+    # different endpoint and reports the same CVE as low/suspected (the
+    # 2026-12-07 pentest-vs-bugbounty discrepancy). A prior high finding is
+    # considered re-verified only when the SAME normalized endpoint has a current
+    # finding at confirmed/exploited, or an explicit not-exploitable verdict.
+    current_by_endpoint: Dict[str, List[Dict[str, Any]]] = {}
+    for v in vulns:
+        ep = _norm_endpoint_key(v.get("endpoint") or v.get("url") or "")
+        if ep:
+            current_by_endpoint.setdefault(ep, []).append(v)
+    memory_finding_gaps: List[Dict[str, Any]] = []
+    for pf in (prior.get("known_findings") or []):
+        if not isinstance(pf, dict):
+            continue
+        sev = str(pf.get("severity") or "info").strip().lower()
+        if _SEV_ORDER.get(sev, 9) > _SEV_ORDER["high"]:
+            continue
+        ep = _norm_endpoint_key(pf.get("endpoint") or "")
+        if not ep:
+            continue
+        prior_status = _normalize_finding_status(
+            pf.get("max_status") or pf.get("status") or "confirmed"
+        )
+        prior_rank = _STATUS_RANK.get(prior_status, _STATUS_RANK["confirmed"])
+        candidates = current_by_endpoint.get(ep) or []
+        closed = False
+        current_rank = 0
+        current_status = ""
+        recipe_ok = False
+        for cur in candidates:
+            st = _normalize_finding_status(cur.get("status"))
+            rank = _STATUS_RANK[st]
+            verdict = str(cur.get("exploitation_verdict") or "").strip().lower()
+            current_rank = max(current_rank, rank)
+            current_status = st if rank >= current_rank else current_status
+            # Exact replay of the prior recipe is required to downgrade an
+            # EXPLOITED prior finding. A confirmed finding at the same endpoint
+            # from a weaker request is not a re-verification.
+            if _recipe_replayed(pf, cur):
+                recipe_ok = True
+                if rank >= prior_rank or (
+                    prior_rank >= _STATUS_RANK["exploited"]
+                    and (rank >= _STATUS_RANK["confirmed"]
+                         or verdict in _NOT_EXPLOITABLE_VERDICTS)
+                ):
+                    closed = True
+                    break
+            elif prior_rank < _STATUS_RANK["exploited"] and (
+                rank >= _STATUS_RANK["confirmed"]
+                or verdict in _NOT_EXPLOITABLE_VERDICTS
+            ):
+                closed = True
+                break
+        if not closed:
+            memory_finding_gaps.append({
+                "title": pf.get("title", ""),
+                "severity": sev,
+                "category": _canonical_category(pf.get("category")),
+                "endpoint": pf.get("endpoint", ""),
+                "prior_status": prior_status,
+                "current_status": current_status,
+                "recipe_replayed": recipe_ok,
+                "missing_recipe": (
+                    "prior request headers/query were not replayed"
+                    if prior_rank >= _STATUS_RANK["exploited"] and not recipe_ok
+                    else ""
+                ),
+                "prior_campaigns": pf.get("campaigns") or [],
+            })
+
     depth_gaps: List[Dict[str, Any]] = []
     for v in vulns:
-        cat = str(v.get("category") or "").strip().lower()
+        cat = _canonical_category(v.get("category"))
         st = _normalize_finding_status(v.get("status"))
+        # An explicit not-exploitable verdict is a DOCUMENTED depth result, not
+        # an unattempted gap. Leaving it in depth_gaps made every campaign that
+        # correctly ruled out CORS end as `partial` forever (2026-12-08).
+        verdict = str(v.get("exploitation_verdict") or "").strip().lower()
+        if verdict in _NOT_EXPLOITABLE_VERDICTS or v.get("hygiene"):
+            continue
         if (cat in _EXPLOITABLE_CATEGORIES
                 and _STATUS_RANK[st] == _STATUS_RANK["confirmed"]
                 and _STATUS_RANK[ceiling] > _STATUS_RANK["confirmed"]):
@@ -2965,6 +3479,10 @@ def compute_coverage(campaign: Dict[str, Any]) -> Dict[str, Any]:
         v for v in vulns
         if str(v.get("category") or "").strip().lower() in _EXPLOITABLE_CATEGORIES
         and _STATUS_RANK[_normalize_finding_status(v.get("status"))] >= _STATUS_RANK["confirmed"]
+        # A documented not-exploitable/hygiene result is not a chain primitive.
+        and str(v.get("exploitation_verdict") or "").strip().lower()
+        not in _NOT_EXPLOITABLE_VERDICTS
+        and not v.get("hygiene")
     ]
     chain_required = _STATUS_RANK[ceiling] >= _STATUS_RANK["post_exploited"]
     chain_gaps: List[Dict[str, Any]] = []
@@ -2983,7 +3501,7 @@ def compute_coverage(campaign: Dict[str, Any]) -> Dict[str, Any]:
     # verdict is an UNATTEMPTED exploitation gap: recon found it, nobody tried it.
     exploitation_gaps: List[Dict[str, Any]] = []
     for v in vulns:
-        cat = str(v.get("category") or "").strip().lower()
+        cat = _canonical_category(v.get("category"))
         has_cve = (bool(str(v.get("cve") or "").strip())
                    or bool(_CVE_RE.search(str(v.get("title") or ""))))
         if not (cat in _EXPLOITABLE_CATEGORIES or has_cve):
@@ -3004,6 +3522,47 @@ def compute_coverage(campaign: Dict[str, Any]) -> Dict[str, Any]:
             "status": st,
         })
 
+    # RED TEAM OBJECTIVE GATE. A red-team run whose ceiling is `cleaned_up` is not
+    # complete merely because it collected low/info findings: it must achieve a
+    # validated exploitation/foothold and at least one end-to-end chain, and any
+    # post-exploitation claim must reach cleanup. This closes the gap where a
+    # redteam campaign finalised with 0 exploited / 0 chains / 0 cleanup.
+    redteam_gaps: List[Dict[str, Any]] = []
+    if mode == "redteam":
+        exploited = [
+            v for v in vulns
+            if _STATUS_RANK[_normalize_finding_status(v.get("status"))] >= _STATUS_RANK["exploited"]
+        ]
+        post = [
+            v for v in vulns
+            if _STATUS_RANK[_normalize_finding_status(v.get("status"))] >= _STATUS_RANK["post_exploited"]
+        ]
+        cleaned = [
+            v for v in vulns
+            if _normalize_finding_status(v.get("status")) == "cleaned_up"
+        ]
+        if not exploited:
+            redteam_gaps.append({
+                "kind": "no_exploitation",
+                "title": "No validated exploitation or initial foothold",
+                "detail": "redteam ceiling is cleaned_up; at least one exploited/post_exploited "
+                          "objective or documented no-path verdict is required.",
+            })
+        if not chains_built:
+            redteam_gaps.append({
+                "kind": "no_chain",
+                "title": "No end-to-end kill chain",
+                "detail": "compose the validated primitives into at least one chain "
+                          "(initial access -> privesc/lateral -> collection -> cleanup).",
+            })
+        if post and not cleaned:
+            redteam_gaps.append({
+                "kind": "cleanup",
+                "title": "Post-exploitation without cleanup",
+                "detail": "redteam RoE requires cleanup/rollback evidence (cleaned_up) for "
+                          "post-exploitation actions and canary-only collection.",
+            })
+
     # WEB-SURFACE ENUMERATION FLOOR. A framework-backed web app must show breadth
     # (distinct vuln classes + distinct tested endpoints) before it can close, so a
     # run can't stop after only the obvious high-value bugs while most of the app is
@@ -3013,7 +3572,7 @@ def compute_coverage(campaign: Dict[str, Any]) -> Dict[str, Any]:
         vuln_classes: set = set()
         endpoints_tested: set = set()
         for v in vulns:
-            cat = str(v.get("category") or "").strip().lower()
+            cat = _canonical_category(v.get("category"))
             if cat:
                 vuln_classes.add(cat)
             ek = _norm_endpoint_key(v.get("endpoint") or v.get("url") or "")
@@ -3041,14 +3600,17 @@ def compute_coverage(campaign: Dict[str, Any]) -> Dict[str, Any]:
         "planes_examined": sorted(examined & discovered),
         "breadth_gaps": breadth_gaps,
         "memory_breadth_gaps": memory_gaps,
+        "memory_finding_gaps": memory_finding_gaps,
         "depth_gaps": depth_gaps,
         "chains_built": chains_built,
         "chain_gaps": chain_gaps,
         "exploitation_gaps": exploitation_gaps,
+        "redteam_gaps": redteam_gaps,
         "surface_gaps": surface_gaps,
         "coverage_pct": coverage_pct,
-        "complete": not (breadth_gaps or memory_gaps or depth_gaps
-                         or chain_gaps or exploitation_gaps or surface_gaps),
+        "complete": not (breadth_gaps or memory_gaps or memory_finding_gaps
+                         or depth_gaps or chain_gaps or exploitation_gaps
+                         or redteam_gaps or surface_gaps),
         "engagement_mode": mode,
         "exploitation_ceiling": ceiling,
     }
@@ -4318,6 +4880,63 @@ def get_focus_knowledge(focus: Any) -> Dict[str, Any]:
 
 
 
+def _format_duration(seconds: Any) -> str:
+    """Human-readable duration for report document control."""
+    try:
+        dur = int(seconds or 0)
+    except (TypeError, ValueError):
+        dur = 0
+    if dur <= 0:
+        return "N/A"
+    h, rem = divmod(dur, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}h {m}m" if h else f"{m}m {s}s"
+
+
+def _patch_report_duration(campaign: Dict[str, Any]) -> None:
+    """Ensure an existing report's document control shows the final duration.
+
+    A sub-agent often generates the report first with duration=0 (N/A); the
+    orchestrator finalizes later with the real duration and the report is
+    preserved. Patch that one line regardless of which path wrote the report.
+    """
+    rel = str(campaign.get("report_path") or "").strip()
+    if not rel:
+        return
+    path = REPORTS_DIR / Path(rel).name
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    patched = re.sub(
+        r"\| \*\*Test Duration\*\* \| [^|]*\|",
+        f"| **Test Duration** | {_format_duration(campaign.get('duration_seconds'))} |",
+        text,
+    )
+    if patched == text:
+        return
+    try:
+        path.write_text(patched, encoding="utf-8")
+        import os as _os
+        _os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _campaign_duration_seconds(campaign: Dict[str, Any]) -> int:
+    """Derive elapsed seconds from the campaign start when the agent did not
+    pass duration_seconds (a common source of 'Test Duration: N/A')."""
+    try:
+        started = datetime.fromisoformat(
+            str(campaign.get("date") or "").replace("Z", "+00:00")
+        )
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
+        return max(0, int((datetime.now(timezone.utc) - started).total_seconds()))
+    except (TypeError, ValueError):
+        return 0
+
+
 def _generate_report_from_db(
     campaign_id: str,
     campaign: Dict[str, Any],
@@ -4378,13 +4997,7 @@ def _generate_report_from_db(
     methodology = _resolve_methodology(campaign.get("methodology"), engagement_mode)
     started = campaign.get("date", now)
     doc_ref = f"BTNG-{campaign_id.upper()}"
-    dur = int(campaign.get("duration_seconds", 0) or 0)
-    if dur:
-        _h, _rem = divmod(dur, 3600)
-        _m, _s = divmod(_rem, 60)
-        dur_str = f"{_h}h {_m}m" if _h else f"{_m}m {_s}s"
-    else:
-        dur_str = "N/A"
+    dur_str = _format_duration(campaign.get("duration_seconds"))
 
     A(f"# {_MODE_REPORT_LABEL.get(engagement_mode, 'Security Assessment')} Report: {host}\n\n")
     A("> **Batitong** · AI-driven autonomous offensive security platform\n\n")
@@ -4409,31 +5022,63 @@ def _generate_report_from_db(
     A("> *This document contains confidential information. Distribution is "
       "restricted to authorized personnel. Unauthorized disclosure, copying, or "
       "distribution is strictly prohibited.*\n\n")
+    _destructive_rule = (
+        "Destructive actions require explicit written authorization."
+        if roe.get("destructive_actions") == "requires_explicit_written_authorization"
+        else "Destructive actions are forbidden by this mode."
+    )
     A("> **Rules of Engagement.** "
       f"{roe.get('notes', '')} Data-handling: canary/marker data only — no real "
-      "PII exfiltrated. Destructive actions require explicit written authorization.\n\n---\n\n")
+      f"PII exfiltrated. {_destructive_rule}\n\n---\n\n")
 
     A("## MANAGEMENT SUMMARY\n\n")
     A("> *For non-technical readers and decision-makers.*\n\n")
 
-    if n_crit > 0:
+    _risk = str(overall_risk or "").strip().lower()
+    if _risk == "critical":
         posture = "CRITICAL: Immediate Action Required"
-        posture_text = (
-            f"The system tested (**{host}**) presents an **extremely poor security posture**. "
-            f"Our team confirmed {n_crit} critical and {n_high} high severity vulnerabilities, "
-            "enabling complete compromise through multiple independent attack paths."
-        )
-    elif n_high > 0:
+        if exploited > 0:
+            _validated = (f"{exploited} finding was" if exploited == 1
+                          else f"{exploited} findings were")
+            posture_text = (
+                f"The system tested (**{host}**) presents an **extremely poor security posture**. "
+                f"Our team confirmed {n_crit} critical and {n_high} high severity vulnerabilities; "
+                f"{_validated} validated with a working proof-of-concept. "
+                "Treat the affected data and access paths as compromised and remediate immediately."
+            )
+        else:
+            posture_text = (
+                f"The system tested (**{host}**) presents an **extremely poor security posture**. "
+                f"Our team confirmed {n_crit} critical and {n_high} high severity vulnerabilities. "
+                "These are demonstrated potential and require immediate remediation."
+            )
+    elif _risk == "high":
         posture = "HIGH: Urgent Remediation Required"
         posture_text = (
             f"The system tested (**{host}**) has significant security weaknesses. "
             f"{n_high} high severity vulnerabilities were identified requiring urgent attention."
         )
-    else:
+    elif _risk == "medium":
         posture = "MEDIUM: Security Improvements Needed"
         posture_text = (
             f"The system tested (**{host}**) has moderate security issues that should be addressed."
         )
+    elif _risk == "low":
+        posture = "LOW: Hardening Recommended"
+        posture_text = (
+            f"The system tested (**{host}**) has limited confirmed issues at this time. "
+            "The findings are primarily hardening/configuration matters; this does not by "
+            "itself prove that no deeper attack path exists."
+        )
+    else:
+        posture = "INFORMATIONAL"
+        posture_text = (
+            f"No exploitable impact was confirmed against **{host}** in this run. "
+            "Coverage and objective gaps, if any, are listed above."
+        )
+    if engagement_mode == "redteam" and not (n_crit or n_high):
+        posture_text += (" The red-team objective (validated kill chain through cleanup) "
+                         "was not achieved; see the coverage/objective section.")
 
     A(f"### Overall Security Posture: {posture}\n\n")
     A(f"{posture_text}\n\n")
@@ -4525,14 +5170,66 @@ def _generate_report_from_db(
     if cov["memory_breadth_gaps"]:
         A(f"- **Memory gaps (proven in prior runs, absent this run):** "
           f"`{', '.join(cov['memory_breadth_gaps'])}` — re-examine to stay consistent with history.\n")
+    if cov.get("memory_finding_gaps"):
+        A(f"- **Prior HIGH/CRITICAL findings not re-verified ({len(cov['memory_finding_gaps'])}):** "
+          "the same endpoint must be re-tested (or explicitly recorded as not-exploitable) "
+          "before this run can claim completeness:\n")
+        for g in cov["memory_finding_gaps"][:10]:
+            A(f"    - [{g.get('severity','')}] {g.get('title','')} — `{g.get('endpoint','')}`\n")
     if cov["depth_gaps"]:
         A(f"- **Depth gaps ({len(cov['depth_gaps'])}):** exploitable finding(s) left at "
           f"`confirmed` below the `{cov['exploitation_ceiling']}` ceiling:\n")
         for d in cov["depth_gaps"][:10]:
             A(f"    - {d['title']} (`{d['category']}`)\n")
+    if cov.get("redteam_gaps"):
+        A(f"- **Red-team objective gaps ({len(cov['redteam_gaps'])}):** "
+          "a red-team engagement is not complete on low/info findings alone:\n")
+        for g in cov["redteam_gaps"]:
+            A(f"    - **{g.get('title','')}** — {g.get('detail','')}\n")
     A(f"- **Completeness verdict:** "
       f"**{'COMPLETE' if cov['complete'] else 'INCOMPLETE — gaps above'}**\n\n")
+    if engagement_mode == "redteam":
+        n_expl = int(stats.get("exploited", 0) or 0)
+        n_post = int(stats.get("post_exploited", 0) or 0)
+        n_clean = int(stats.get("cleaned_up", 0) or 0)
+        A("### Red Team Objective & Cleanup\n\n")
+        A(f"- **Exploited objectives:** {n_expl}; **post-exploited:** {n_post}; "
+          f"**cleaned up:** {n_clean}\n")
+        A(f"- **Kill chains built:** {len(cov.get('chains_built') or [])}\n")
+        A(f"- **Footholds recorded:** {len(get_access(campaign_id))}\n")
+        if cov.get("redteam_gaps"):
+            A("- **Objective verdict:** **NOT ACHIEVED** — the gaps above must be "
+              "closed or a forced close must carry a documented written justification.\n\n")
+        else:
+            A("- **Objective verdict:** validated chain achieved; cleanup evidence "
+              "recorded where post-exploitation was performed.\n\n")
     prior = campaign.get("prior_intel") or {}
+    # This section is specifically the HIGH/CRITICAL verification checklist. A
+    # prior MEDIUM `exploited` finding is not part of it (and must not be labelled
+    # "re-verified/closed" when it was never replayed this run).
+    prior_high = [
+        pf for pf in (prior.get("known_findings") or [])
+        if isinstance(pf, dict)
+        and _SEV_ORDER.get(str(pf.get("severity") or "").lower(), 9) <= _SEV_ORDER["high"]
+    ]
+    if prior_high:
+        A("### Prior High/Critical Findings (cross-run)\n\n")
+        A("Cross-run memory is used as a verification checklist, not as a current "
+          "proof. A prior exploited finding is only closed by replaying its exact "
+          "request recipe (headers/query/body) this run.\n\n")
+        for pf in prior_high[:15]:
+            p_ep = _norm_endpoint_key(pf.get("endpoint") or "")
+            gap = next(
+                (g for g in (cov.get("memory_finding_gaps") or [])
+                 if _norm_endpoint_key(g.get("endpoint") or "") == p_ep),
+                None,
+            )
+            verdict = ("**NOT re-verified at required status**" if gap
+                       else "re-verified/closed")
+            A(f"- **{str(pf.get('severity','')).upper()}** {pf.get('title','')} — "
+              f"`{pf.get('endpoint','')}` — prior status: "
+              f"`{pf.get('max_status') or pf.get('status') or 'unknown'}` — {verdict}\n")
+        A("\n")
     if prior.get("version_conflicts"):
         A("> **Fingerprint consistency:** conflicting versions recorded across runs — "
           + "; ".join(f"{k}: {', '.join(v)}" for k, v in prior["version_conflicts"].items())
@@ -4550,6 +5247,16 @@ def _generate_report_from_db(
         ep    = ep[:50]+"..." if len(ep)>50 else ep
         title = v.get("title","")[:50]+"..." if len(v.get("title",""))>50 else v.get("title","")
         A(f"| {i+1} | `{v.get('id','')}` | {title} | {sev(v)} | {cvss} | {stat(v)} | `{ep}` |\n")
+    _placeholder_findings = [v for v in vulns if _evidence_placeholder_fields(v)]
+    if _placeholder_findings:
+        A("\n> **Evidence integrity note:** the following finding(s) contain an "
+          "agent-written placeholder (`<redacted>` / `***`) in their raw evidence, "
+          "so the full detail is unavailable in this archive. The dashboard is the "
+          "raw-evidence plane; the provider redactor is automatic. Re-capture and "
+          "re-push these findings with the real response or the original "
+          "`__BTNG_SEC_*__` token.\n>\n")
+        for v in _placeholder_findings[:10]:
+            A(f"> - `{v.get('id','')}` — {v.get('title','')[:120]}\n")
     A("\n---\n\n")
 
     # ── ATTACK CHAINS ────────────────────────────────────────────────
@@ -4753,6 +5460,7 @@ def finalize_campaign(
     agents_dispatched: Optional[List[Dict[str, Any]]] = None,
     final_status: str = "completed",
     force_finalize: bool = False,
+    force_reason: str = "",
 ) -> Dict[str, Any]:
     """
     Finalize a campaign and preserve the intended terminal status.
@@ -4767,6 +5475,8 @@ def finalize_campaign(
     campaign = load_campaign(campaign_id)
     if not campaign:
         return {"error": f"Campaign {campaign_id} not found"}
+    if int(duration_seconds or 0) <= 0:
+        duration_seconds = _campaign_duration_seconds(campaign)
 
     # DEPTH GATE (server-enforced) — turn the orchestrator's soft "finalize FORBIDDEN
     # while a lead is un-driven" instruction into a hard default-deny. Blocks ONLY on
@@ -4783,7 +5493,9 @@ def finalize_campaign(
             cov = {}
         exploitation_gaps = cov.get("exploitation_gaps") or []
         surface_gaps = cov.get("surface_gaps") or {}
-        if exploitation_gaps or surface_gaps:
+        memory_finding_gaps = cov.get("memory_finding_gaps") or []
+        redteam_gaps = cov.get("redteam_gaps") or []
+        if exploitation_gaps or surface_gaps or memory_finding_gaps or redteam_gaps:
             parts: List[str] = []
             if exploitation_gaps:
                 parts.append(
@@ -4802,6 +5514,21 @@ def finalize_campaign(
                     "(xss, csrf, idor/bola, access-control, business-logic, redirect, ssrf, injection, "
                     "deserialization, upload …). Push each new finding with evidence."
                 )
+            if memory_finding_gaps:
+                parts.append(
+                    f"{len(memory_finding_gaps)} PRIOR HIGH/CRITICAL finding(s) were not "
+                    "re-verified at the same endpoint. Re-test each endpoint and either "
+                    "re-push the finding with fresh evidence or record "
+                    "exploitation_verdict='not_exploitable' with a reason. Do not silently "
+                    "downgrade a prior exploited result by testing a different route."
+                )
+            if redteam_gaps:
+                parts.append(
+                    "RED TEAM objective incomplete: "
+                    + " ".join(str(g.get("detail") or g.get("title") or "") for g in redteam_gaps)
+                    + " Achieve a validated exploitable chain (or document every tested avenue "
+                      "as a proven-negative) before finalizing; post-exploitation requires cleanup."
+                )
             return {
                 "blocked": True,
                 "reason": "coverage_gate",
@@ -4810,6 +5537,8 @@ def finalize_campaign(
                 "coverage": {
                     "exploitation_gaps": exploitation_gaps,
                     "surface_gaps": surface_gaps,
+                    "memory_finding_gaps": memory_finding_gaps,
+                    "redteam_gaps": redteam_gaps,
                     "depth_gaps": [d.get("title") for d in (cov.get("depth_gaps") or [])],
                     "chain_gaps": [d.get("title") for d in (cov.get("chain_gaps") or [])],
                     "coverage_pct": cov.get("coverage_pct"),
@@ -4834,11 +5563,29 @@ def finalize_campaign(
                     and len(existing_content) > 10000
                     and report_markdown is not None
                     and len(str(report_markdown).strip()) < len(existing_content)):
-                # Sub-agent or secondary call with shorter content — preserve existing report.
+                # Sub-agent or secondary call with shorter content — preserve existing
+                # report, but backfill the real duration into its document control.
+                # The first finalize often runs with duration_seconds=0 (N/A); a later
+                # orchestrator finalize then hits this guard. Leaving N/A is a
+                # client-visible inconsistency.
                 campaign["duration_seconds"] = max(
                     campaign.get("duration_seconds", 0), duration_seconds)
                 if executive_summary:
                     campaign["executive_summary"] = executive_summary
+                if duration_seconds > 0:
+                    patched = re.sub(
+                        r"\| \*\*Test Duration\*\* \| [^|]*\|",
+                        f"| **Test Duration** | {_format_duration(duration_seconds)} |",
+                        existing_content,
+                    )
+                    if patched != existing_content:
+                        try:
+                            report_file = REPORTS_DIR / Path(existing_report_path).name
+                            report_file.write_text(patched, encoding="utf-8")
+                            import os as _os
+                            _os.chmod(report_file, 0o600)
+                        except OSError:
+                            pass
                 save_campaign(campaign)
                 return {
                     "campaign_id": campaign_id,
@@ -4870,9 +5617,31 @@ def finalize_campaign(
     campaign["executive_summary"] = executive_summary
 
     if agents_dispatched:
-        campaign["agents_dispatched"] = agents_dispatched
-        cascade_depth = max((a.get("level", 0) for a in agents_dispatched), default=0)
-        campaign["cascade_depth"] = cascade_depth
+        # MERGE with the attribution already rolled up from pushed findings.
+        # A finalize call that lists only the orchestrator/tester/verifier must
+        # not erase the specialists that actually produced findings.
+        merged: Dict[str, Dict[str, Any]] = {}
+        for a in list(campaign.get("agents_dispatched") or []) + list(agents_dispatched):
+            if isinstance(a, str):
+                a = {"agent": a, "level": 1}
+            if not isinstance(a, dict):
+                continue
+            name = str(a.get("agent") or a.get("name") or a.get("type") or "").strip().lower()
+            if not name:
+                continue
+            try:
+                level = int(a.get("level") or 1)
+            except (TypeError, ValueError):
+                level = 1
+            prior = merged.get(name)
+            if prior:
+                prior["level"] = max(int(prior.get("level") or 1), level)
+            else:
+                merged[name] = {**a, "agent": name, "level": level}
+        if merged:
+            campaign["agents_dispatched"] = list(merged.values())
+            campaign["cascade_depth"] = max(
+                (int(a.get("level") or 0) for a in merged.values()), default=0)
 
     # Detect if agent passed a file path / reference instead of actual content.
     # This happens when the agent says "See full report at /output/..." instead
@@ -4883,7 +5652,7 @@ def finalize_campaign(
         or report_markdown.strip().startswith("See full report")
         or report_markdown.strip().startswith("Report available")
         or report_markdown.strip().startswith("/")
-        or report_markdown.strip().startswith("pentest_report_")
+        or bool(re.match(r"^[a-z][a-z0-9_-]*_report_", report_markdown.strip()))
         or (len(report_markdown.strip()) < 500 and ("report" in report_markdown.lower() or "path" in report_markdown.lower()))
     )
 
@@ -4895,10 +5664,26 @@ def finalize_campaign(
         target_id = campaign.get("target_id", "unknown")
         target = load_target(target_id)
         host = target.get("host", target_id) if target else target_id
-        fname = f"pentest_report_{host}_{_today_compact()}-{_time_compact()}.md"
+        _mode_prefix = _normalize_engagement_mode(campaign.get("engagement_mode"))
+        fname = f"{_mode_prefix}_report_{host}_{_today_compact()}-{_time_compact()}.md"
         REPORTS_DIR.mkdir(parents=True, exist_ok=True)
-        (REPORTS_DIR / fname).write_text(report_markdown, encoding="utf-8")
+        try:
+            import os as _os
+            _os.chmod(REPORTS_DIR, 0o700)
+        except OSError:
+            pass
+        _report_path = REPORTS_DIR / fname
+        _report_path.write_text(report_markdown, encoding="utf-8")
+        try:
+            import os as _os
+            _os.chmod(_report_path, 0o600)
+        except OSError:
+            pass
         campaign["report_path"] = f"/reports/{fname}"
+
+    # The report may have been written earlier by a sub-agent with duration=0;
+    # patch the final duration line before the campaign is persisted.
+    _patch_report_duration(campaign)
 
     save_campaign(campaign)
 
@@ -4916,13 +5701,27 @@ def finalize_campaign(
                 save_target(tgt)
         _cov = compute_coverage(campaign)
         campaign["coverage"] = _cov
+        # Honest terminal status: a run that finalized with any open coverage
+        # gap is NOT a clean 'completed' campaign. The report already prints
+        # "INCOMPLETE"; the dashboard must not disagree. force_finalize is
+        # recorded for audit instead of being a silent bypass.
+        if not _cov.get("complete") and campaign.get("status") == "completed":
+            campaign["status"] = "partial"
+            campaign["coverage_incomplete"] = True
+        elif campaign.get("status") != "partial":
+            campaign.pop("coverage_incomplete", None)
+        if force_finalize:
+            campaign["force_finalize"] = True
+            campaign["force_finalize_reason"] = str(force_reason or "").strip()
         save_campaign(campaign)
         coverage_summary = {
             "coverage_pct": _cov.get("coverage_pct"),
             "complete": _cov.get("complete"),
             "breadth_gaps": _cov.get("breadth_gaps"),
             "memory_breadth_gaps": _cov.get("memory_breadth_gaps"),
+            "memory_finding_gaps": [g.get("title") for g in (_cov.get("memory_finding_gaps") or [])],
             "depth_gaps": [d.get("title") for d in _cov.get("depth_gaps", [])],
+            "surface_gaps": _cov.get("surface_gaps") or {},
         }
         _mine_lessons_from_campaign(campaign)
         # Adaptive loop: grow/refresh skill knowledge from newly-validated lessons.
@@ -4932,7 +5731,7 @@ def finalize_campaign(
 
     return {
         "campaign_id": campaign_id,
-        "status": normalized_status,
+        "status": campaign.get("status", normalized_status),
         "total_findings": campaign.get("stats", {}).get("total_findings", 0),
         "overall_risk": campaign.get("overall_risk"),
         "report_path": campaign.get("report_path", ""),

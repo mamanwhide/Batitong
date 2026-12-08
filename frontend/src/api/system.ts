@@ -254,6 +254,8 @@ export const mcpIntegrationsApi = {
 
 export type ProxyRoutingMode = "direct_first" | "proxy_chain" | "off";
 
+export type CanaryStatus = "unchecked" | "ok" | "degraded" | "failed";
+
 export interface VerifiedProxyEntry {
   id: number;
   url: string;
@@ -261,18 +263,52 @@ export interface VerifiedProxyEntry {
   source: string;
   healthy: boolean;
   cooldown_remaining_s: number;
+  runtime_cooldown_remaining_s?: number;
   failures: number;
   verified_at: string | null;
+  exit_ip?: string | null;
+  ip_verified?: boolean;
+  canary_ok?: boolean | null;
+  canary_l3_ok?: boolean | null;
+  canary_status?: CanaryStatus;
+  canary_ttfb_ms?: number | null;
+  canary_score?: number | null;
+  canary_checked_at?: string | null;
+  canary_quarantined?: boolean;
+  canary_quarantine_remaining_s?: number;
+}
+
+export interface ProxyPolicy {
+  sticky: boolean | null;
+  sticky_effective: boolean;
+  sticky_source: string;
+  sticky_ttl_ms: number;
+  sticky_ttl_source: string;
+  require_canary: boolean | null;
+  require_canary_effective: boolean;
+  require_canary_source: string;
+  allowed_schemes: string[];
+  provider_matrix: Record<string, string>;
 }
 
 export interface ProxyPoolSnapshot {
   mode: ProxyRoutingMode;
+  version?: number;
+  schema?: string;
+  policy?: ProxyPolicy;
   strategy: string;
   auto_public_sources: boolean;
   custom_proxies: string;
   custom_count: number;
   direct_healthy: boolean;
   direct_cooldown_remaining_s: number;
+  runtime_state_age_s?: number | null;
+  account_cooldown_remaining_s?: number;
+  canary_age_s?: number | null;
+  canary_last_cycle_at?: string | null;
+  canary_last_trigger?: string | null;
+  canary_checked_count?: number;
+  canary_healthy_count?: number;
   refreshing: boolean;
   checked_progress: number;
   total_candidates: number;
@@ -288,6 +324,9 @@ export interface ProxySettingsInput {
   mode?: ProxyRoutingMode;
   auto_public_sources?: boolean;
   custom_proxies?: string;
+  sticky?: boolean;
+  sticky_ttl_ms?: number;
+  require_canary?: boolean;
 }
 
 export const proxySettingsApi = {
@@ -296,4 +335,6 @@ export const proxySettingsApi = {
     api.post<ProxyPoolSnapshot>("/settings/proxies", body),
   refresh: (wait = false) =>
     api.post<ProxyPoolSnapshot>(`/settings/proxies/refresh${wait ? "?wait=true" : ""}`),
+  canary: () =>
+    api.post<{ requested: boolean }>("/settings/proxies/canary"),
 };

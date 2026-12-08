@@ -127,7 +127,9 @@ adaptive health. They are deterministic and read-only unless noted:
 - `dashboard_next_moves` — the live "what to do next" surface: composition opportunities
   (findings/footholds that combine into a larger chain), open exploitation gaps, and ranked,
   budget-bounded **dispatch directives** (re-dispatch a specialist, close out a spent lead,
-  pivot from a foothold, or fuse findings into one chain).
+  pivot from a foothold, or fuse findings into one chain). For a live campaign it also
+  auto-seeds the corresponding deduped blackboard intents (max 8); it never seeds a
+  completed/failed campaign and never writes findings.
 - `dashboard_replan` — a bounded reactive re-plan: a live attack-graph briefing (planes,
   findings, footholds, gaps, directives) to plan the next kill-chain segment when a material
   change appears.
@@ -139,6 +141,29 @@ adaptive health. They are deterministic and read-only unless noted:
 - `dashboard_synthesize_credentials` — **authorized engagements only, off by default,
   in-scope only:** synthesize a bounded targeted wordlist from harvested patterns and return
   a scope-gated spray *plan* (never auto-executed) for the RCE → harvest → lateral pivot.
+
+### 4.7 Campaign blackboard (Phase 2A, advisory)
+
+The blackboard is a durable facts/intents/hints work graph, not a second evidence store.
+Findings still pass through `E1`; finalization still passes through `E2`.
+
+- `dashboard_blackboard_snapshot` — read counts, open intents, facts, hints, lease warnings.
+- `dashboard_blackboard_add_fact` — upsert a compact coordination fact (no raw secrets).
+- `dashboard_blackboard_add_hint` — add operator/planner context (never authorization).
+- `dashboard_blackboard_propose_intent` — create a deduped, prioritized work item.
+- `dashboard_blackboard_claim_intent` — lease an intent; returns a fencing generation.
+- `dashboard_blackboard_finish_intent` — done/blocked/abandoned/released with lease proof.
+- `dashboard_blackboard_seed_intents` — turn `dashboard_next_moves` directives into <= 8 intents.
+
+Phase 2B's OpenCode `task` dispatch gate (`conf/blackboard-gate.ts`) is
+implemented and unit-tested but **not mounted by default**: OpenCode 1.18.35
+hangs `models`/`mcp list`/`debug` when any external plugin file is present.
+Today the lease + generation fencing is enforced at the MCP tool layer and the
+orchestrator/harness prompt; the gate is opt-in for a future compatible
+OpenCode release.
+
+See [blackboard.md](blackboard.md) for the data model, safety projection,
+dispatch gate design, and workflow.
 
 ---
 
@@ -180,6 +205,19 @@ The MCP enforces:
 - no implicit privilege escalation.
 
 This is the **key to Batitong's overall security**.
+
+Provider-bound redaction is scope-aware: credentials/PII (passwords, API keys,
+tokens, cookies, private keys, emails, cards, …) are tokenized, but **correlation
+ids are not** — `session_id`, `campaign_id`, `target_id`, `intent_id`, and
+`node_id` stay visible. Tokenizing `session_id` made the executor see
+`__BTNG_SEC_*__` in its own tool call and spend reasoning turns trying to
+reconcile it (2026-12-07 campaign stall). The fix is covered by
+`scripts/test-redactor-ids.mjs` in CI.
+
+The authenticated operator UI/CLI is the **raw evidence plane**: terminal and
+`./batitong.sh --log` exports detokenize provider tokens, and agent-written
+`<redacted>`/`***` placeholders in evidence are rejected. See
+[redaction-user-visibility.md](redaction-user-visibility.md).
 
 ---
 

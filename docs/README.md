@@ -11,6 +11,11 @@ Reference documentation for **Batitong**, the open-source reference implementati
 | [InternalAllTheThings Review Ledger](iatt-source-review-status.md) | Source review ledger, seven loadable assessment guides, agent integration, and offline validation. |
 | [Frontend Web Design Specification](frontend-design.md) | Design specification for the Mission Control web console: information architecture, UX flows, HUD visual system, component model, and API contract. |
 | [Rebuild and Troubleshooting](rebuild-and-troubleshooting.md) | Stack recovery (`./install.sh`, `scripts/update-default-stack.cjs`), live bind-mounts vs rebuilds, and single-live-campaign fallback recovery. |
+| [Architecture Benchmark](architecture-benchmark.md) | Comparison against sibling projects (NetScan, Cairn, ARTEX, minimind, zvec) and a prioritized, additive roadmap for offensive scale without regressing PGRS. |
+| [Campaign Runtime](campaign-runtime.md) | Phase 0 contract + Phase 1 implementation of the durable retest scheduler, launch admission, quota governor, and auto-retest policy. |
+| [Campaign Blackboard](blackboard.md) | Phase 2A facts/intents/hints work graph with lease fencing, safe fact projection, MCP tools, and the dashboard Blackboard tab. The Phase 2B OpenCode gate is documented as optional/experimental due to an upstream plugin-loader hang. |
+| [Mode & Domain Gap Analysis](mode-domain-gap-analysis.md) | Comparison of the 3 latest campaigns (pentest + bug bounty, two domains) plus the redteam addendum: coverage/memory/chain/cleanup/report/scope gaps, implemented hardening, and prioritized next steps. |
+| [Redaction & User Visibility](redaction-user-visibility.md) | Audit of provider-only masking vs user-visible raw evidence: terminal/CLI detokenization, log correlation, agent-placeholder rejection, and the raw-data rules. |
 
 ## Architecture & Web Console Visuals
 

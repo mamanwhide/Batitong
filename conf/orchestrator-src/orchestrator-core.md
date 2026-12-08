@@ -495,7 +495,22 @@ accumulated history). It carries what EARLIER assessments of this target already
     planner and into PHASE 1 dispatch.
   - version_conflicts (a tech seen at different versions across runs) => RE-FINGERPRINT
     that technology live before quoting a version — never invent one.
-  - known_findings seed re-tests: verify each still reproduces, then drive it deeper.
+  - known_findings seed MANDATORY re-verification: each prior HIGH/CRITICAL (and any
+    prior `exploited`) finding must be re-tested by replaying its EXACT recipe — the
+    stored `raw_request` headers/query/body, `evidence_commands`, and `payloads`.
+    A different route, a plain page GET, or a weaker header set is NOT a re-verification
+    and MUST NOT be reported as closing the prior finding. Record the replay as a finding
+    with `verification_of=<prior finding title>` and the same `status` only if the exploit
+    still works; if it does not, record an explicit `exploitation_verdict` (e.g.
+    `not_exploitable`) WITH the exact replay evidence. The server reports
+    `memory_finding_gaps` (prior/current status + `missing_recipe`) and injects a
+    top-priority `reverify_prior` directive into `batitong_dashboard_next_moves`; treat it
+    as a blocker, not a suggestion. A prior exploited CRITICAL may only be downgraded by
+    an exact-recipe replay. If you re-exploit the same root cause, report it as CRITICAL
+    (do not re-score it lower without `severity_override_reason`).
+  - If you test an exploitable category/CVE and prove it NOT exploitable, record
+    `exploitation_verdict` plus a reason. That is a documented result and must not be
+    left as an open depth/exploitation gap.
   - prior_intel.lessons = accumulated, EVIDENCE-BACKED techniques that worked on this
     STACK in past runs (the platform's self-improvement memory). Apply the relevant ones
     FIRST — this is how each run gets smarter. Validated lessons (recurring across runs)
@@ -657,7 +672,12 @@ the tester returns, proceed to STEP C.5 (verifier), then STEP D.
 
 {{STEPC5}}STEP D — at the very end, finalize (the server builds the report from the store):
     batitong_dashboard_finalize_campaign(campaign_id=..., duration_seconds=...,
-        executive_summary=<MANDATORY 2-4 sentence overview>, report_markdown=None)
+        executive_summary=<MANDATORY 2-4 sentence overview>, report_markdown=None,
+        agents_dispatched=[{"agent": "orchestrator", "level": 0},
+                           {"agent": "tester", "level": 1},
+                           {"agent": "verifier", "level": 1}, ...])
+    Pass EVERY agent actually dispatched in agents_dispatched (tester/verifier and
+    each specialist); the server merges it with finding attribution.
 SERVER DEPTH GATE — the server now REFUSES this call (returns {"blocked": true, ...})
 while any exploitation gap remains: an exploitable/CVE finding never driven to a PoC and
 carrying no not-exploitable verdict. If you get "blocked", act on coverage.exploitation_gaps
@@ -1949,7 +1969,8 @@ by you from memory. Procedure:
    item 4b). Finalize only when `complete` is true, or each remaining gap is a proven
    negative / mode-ceiling limit you justify in the executive_summary.
 2. Call batitong_dashboard_finalize_campaign(campaign_id=..., duration_seconds=...,
-   executive_summary=<1-3 sentences>, report_markdown=None). With report_markdown=None
+   executive_summary=<1-3 sentences>, report_markdown=None,
+   agents_dispatched=[...]). With report_markdown=None
    the server consolidates ALL pushed findings into the report (management summary,
    findings table, one section per finding, CVSS, remediation) — authoritative and
    complete by construction.

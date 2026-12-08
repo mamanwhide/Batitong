@@ -1,7 +1,7 @@
 import { Suspense, lazy, useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useParams, useNavigate, Link } from "react-router-dom";
-import { FileText, Square, Play, Trash2 } from "lucide-react";
+import { FileText, Square, Play, Trash2, Clock } from "lucide-react";
 import { campaignsApi } from "@/api/campaigns";
 import { PageHeader } from "@/components/layout/PageHeader";
 import { Panel } from "@/components/ui/Panel";
@@ -18,6 +18,7 @@ import { FindingDrawer } from "@/components/findings/FindingDrawer";
 import { LiveBadge } from "@/components/campaign/LiveBadge";
 import { LiveFindingsFeed } from "@/components/campaign/LiveFindingsFeed";
 import { EvidenceGallery } from "@/components/campaign/EvidenceGallery";
+import { BlackboardPanel } from "@/components/campaign/BlackboardPanel";
 import { subscribeTerminal } from "@/api/terminal";
 import { mobileApi } from "@/api/mobile";
 import { useNotifications } from "@/store/notifications";
@@ -46,7 +47,7 @@ const MobileDeviceMirror = lazy(() =>
   })),
 );
 
-type TabKey = "findings" | "infrastructure" | "evidence" | "mobile";
+type TabKey = "findings" | "infrastructure" | "evidence" | "blackboard" | "mobile";
 
 export function CampaignDetailPage() {
   const { id = "" } = useParams();
@@ -61,6 +62,27 @@ export function CampaignDetailPage() {
     queryKey: ["campaign", id],
     queryFn: () => campaignsApi.get(id),
     refetchInterval: (q) => (q.state.data?.status === "live" ? 5_000 : false),
+  });
+
+  // Durable retest queue state (Phase 1 campaign runtime). `retry: false` keeps
+  // an older/rolling backend from spamming the UI before the endpoint exists.
+  const scheduleQuery = useQuery({
+    queryKey: ["campaign-schedule", id],
+    queryFn: () => campaignsApi.schedule(id),
+    refetchInterval: 10_000,
+    retry: false,
+    enabled: Boolean(id),
+  });
+  const activeJob = scheduleQuery.data?.jobs.find(
+    (job) => job.status === "pending" || job.status === "running",
+  );
+
+  const blackboardQuery = useQuery({
+    queryKey: ["campaign-blackboard", id],
+    queryFn: () => campaignsApi.blackboard(id),
+    refetchInterval: 10_000,
+    retry: false,
+    enabled: Boolean(id),
   });
 
   const isLive = campaignQuery.data?.status === "live";
@@ -78,6 +100,8 @@ export function CampaignDetailPage() {
       ["campaign-loot", id],
       ["campaign-access", id],
       ["campaign-commands", id],
+      ["campaign-schedule", id],
+      ["campaign-blackboard", id],
     ]) {
       queryClient.invalidateQueries({ queryKey: key });
     }
@@ -119,6 +143,46 @@ export function CampaignDetailPage() {
         kind: "error",
         title: "Resume failed",
         message: e instanceof Error ? e.message : "Could not resume the campaign.",
+      });
+    },
+  });
+
+  const scheduleMutation = useMutation({
+    mutationFn: () => campaignsApi.scheduleRetest(id, { delay_seconds: 900 }),
+    onSuccess: (res) => {
+      queryClient.invalidateQueries({ queryKey: ["campaign-schedule", id] });
+      pushNote({
+        kind: "success",
+        title: res.job.deduplicated ? "Retest already queued" : "Retest queued",
+        message: res.admission.ready
+          ? `Will run on ${res.model || "the configured model"} after the queue admits it.`
+          : `Queued; waiting for admission: ${res.admission.reason}.`,
+      });
+    },
+    onError: (e) => {
+      pushNote({
+        kind: "error",
+        title: "Retest scheduling failed",
+        message: e instanceof Error ? e.message : "Could not queue the retest.",
+      });
+    },
+  });
+
+  const cancelJobMutation = useMutation({
+    mutationFn: (jobId: string) => campaignsApi.cancelRuntimeJob(jobId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["campaign-schedule", id] });
+      pushNote({
+        kind: "success",
+        title: "Retest cancelled",
+        message: "The queued retest was removed. A launch already in flight is not killed.",
+      });
+    },
+    onError: (e) => {
+      pushNote({
+        kind: "error",
+        title: "Cancel failed",
+        message: e instanceof Error ? e.message : "Could not cancel the retest.",
       });
     },
   });
@@ -300,6 +364,16 @@ export function CampaignDetailPage() {
                   {resumeMutation.isPending ? "Resuming…" : "Continue"}
                 </Button>
                 <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => scheduleMutation.mutate()}
+                  disabled={scheduleMutation.isPending || Boolean(activeJob)}
+                  title="Queue a durable retest after 15 minutes (waits for any live run/quota cooldown)."
+                >
+                  <Clock className="h-4 w-4" />
+                  {activeJob ? "Retest queued" : scheduleMutation.isPending ? "Queueing…" : "Retest"}
+                </Button>
+                <Button
                   variant="danger"
                   size="sm"
                   onClick={() => setConfirm("delete")}
@@ -324,6 +398,41 @@ export function CampaignDetailPage() {
           accent="var(--cyan)"
         />
       </div>
+
+      {activeJob && (
+        <Panel
+          className="mt-4"
+          label="Retest queue"
+          action={
+            <button
+              type="button"
+              className="text-xs text-text-muted hover:text-text-primary"
+              onClick={() => cancelJobMutation.mutate(activeJob.id)}
+              disabled={cancelJobMutation.isPending}
+            >
+              {cancelJobMutation.isPending ? "Cancelling…" : "Cancel"}
+            </button>
+          }
+        >
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-2 px-4 py-3 text-sm">
+            <span className="inline-flex items-center gap-2">
+              <Clock className="h-4 w-4 text-cyan" />
+              <span className="capitalize">{activeJob.status}</span>
+            </span>
+            <span className="text-text-muted">
+              {activeJob.status === "running"
+                ? `Started ${formatDate(activeJob.last_run_at)}`
+                : `Next run ${formatDate(activeJob.next_run_at || "")}`}
+            </span>
+            {activeJob.model && (
+              <span className="text-text-muted">Model: {activeJob.model}</span>
+            )}
+            {activeJob.last_admission && (
+              <span className="text-text-muted">Waiting: {activeJob.last_admission}</span>
+            )}
+          </div>
+        </Panel>
+      )}
 
       {/* Live split-panel: terminal stream + live findings feed */}
       {isLive && (
@@ -395,6 +504,11 @@ export function CampaignDetailPage() {
               hint: String(infra.length),
             },
             { value: "evidence", label: "Evidence", hint: String(artifacts.length + extracted.length) },
+            {
+              value: "blackboard",
+              label: "Blackboard",
+              hint: String(blackboardQuery.data?.counts.open_intents ?? 0),
+            },
             ...(showMobileTab
               ? [{
                   value: "mobile",
@@ -481,6 +595,21 @@ export function CampaignDetailPage() {
                   ? retrieveMutation.variables?.path ?? null
                   : null
               }
+            />
+          )}
+        </div>
+
+        <div
+          role="tabpanel"
+          aria-label="Blackboard"
+          className="mt-4"
+          hidden={tab !== "blackboard"}
+        >
+          {tab === "blackboard" && (
+            <BlackboardPanel
+              snapshot={blackboardQuery.data}
+              loading={blackboardQuery.isLoading}
+              error={blackboardQuery.isError}
             />
           )}
         </div>
