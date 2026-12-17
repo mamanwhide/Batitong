@@ -573,9 +573,9 @@ function McpConnectionStatus({
   enabled: boolean;
   opencodeRunning: boolean | null;
 }) {
-  let color = "var(--text-muted)";
-  let label = "Not tested";
-  let detail = 'Save + Apply, then "Test connections".';
+  let color: string;
+  let label: string;
+  let detail: string;
 
   if (!enabled) {
     color = "var(--text-muted)";
