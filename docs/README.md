@@ -21,7 +21,7 @@ Reference documentation for **Batitong**, the open-source reference implementati
 
 | Asset | File |
 |---|---|
-| Reference Implementation (Multi-Container Topology & Pipeline) | [Batitong-Arch.png](pics/PGRS-architecture.png) |
+| Reference Implementation (Multi-Container Topology & Pipeline) | [Batitong-Arch.png](pics/Batitong-Arch.png) |
 | Mission Control dashboard | [dashboard.png](pics/dashboard.png) |
 | Campaigns list | [campaigns.png](pics/campaigns.png) |
 | Campaign detail | [campaign-detail.png](pics/campaign-detail.png) |
