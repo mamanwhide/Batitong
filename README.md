@@ -37,7 +37,7 @@ Autonomous LLM offensive-security agents commonly depend on costly proprietary m
 
 > **JCS Paper Baseline vs. Expanded Repository Catalog:** In `TSP_JCS_92226`, the frozen evaluation snapshot comprised **32 agents** (3 mode orchestrators, 5 functional roles, 24 specialists), **103 skills**, **38 MCP tools**, and controls **$E_1$–$E_6$**. This repository preserves all PGRS invariants (`42/42` static checks verified by `Research/audit_novelty.py`) while expanding the operational catalog to **64 configured agents**, **105 core skills** (plus auto-synthesized `learned-*` skills), **43 MCP tools**, and **$E_1$–$E_9$** ablation switches.
 
-![PGRS Architecture pattern — architectural pattern that decouples the trustworthiness of results from the model capabilities, (Batitong) is an open-source reference implementation](docs/pics/)
+![PGRS Architecture pattern — architectural pattern that decouples the trustworthiness of results from the model capabilities, (Batitong) is an open-source reference implementation](docs/pics/PGRS-architecture.png)
 
 ---
 
