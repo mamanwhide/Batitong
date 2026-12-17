@@ -29,6 +29,15 @@ jobs:
           node-version: "22"
       - name: Research/audit_novelty.py (expects 7/7 VERIFIED)
         run: python3 Research/audit_novelty.py
+      # batitong-settings/skills/ is intentionally .gitignore'd (runtime-mutated
+      # mirror seeded on first container boot by conf/entrypoint-opencode.sh --
+      # see .gitignore's comment above that rule). A fresh CI checkout never
+      # runs that entrypoint, so replicate just its skill-seeding step here
+      # (`cp -a $DEFAULT_SKILLS/. $SKILLS_DIR/`) before the mirror-parity check.
+      - name: Seed batitong-settings/skills (first-boot seed simulation)
+        run: |
+          mkdir -p batitong-settings/skills
+          cp -a conf/skills/. batitong-settings/skills/
       - name: scripts/validate-iatt-resources.cjs
         run: node scripts/validate-iatt-resources.cjs
 
