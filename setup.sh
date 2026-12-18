@@ -19,9 +19,15 @@ ok(){  echo "[OK] $*"; }
 warn(){ echo "[WARN] $*" >&2; }
 
 # Réessaie une commande réseau plusieurs fois pour survivre aux coupures
-# transitoires (TLS handshake timeout, proxy.golang.org lent, miroir GitHub, …).
+# transitoires (TLS handshake timeout, proxy.golang.org lent, miroir GitHub,
+# registres distants comme storage.googleapis.com qui résettent la connexion
+# sous charge, …). Backoff progressif (délai croissant par tentative) au lieu
+# d'un délai fixe : une coupure réseau de plusieurs dizaines de secondes a une
+# vraie chance de passer avant d'abandonner, plutôt que d'épuiser 5 tentatives
+# en ~40s (observé en reproduction : 5/5 échecs à 10s fixe sur un seul blip
+# réseau GCS, qui a fait échouer tout le build après ~20 min de travail).
 retry(){
-  local n=1 max="${RETRY_MAX:-5}" delay="${RETRY_DELAY:-10}"
+  local n=1 max="${RETRY_MAX:-6}" delay="${RETRY_DELAY:-15}"
   while true; do
     if "$@"; then
       return 0
@@ -30,9 +36,9 @@ retry(){
       warn "échec définitif après ${max} tentatives: $*"
       return 1
     fi
-    warn "tentative ${n}/${max} échouée, nouvel essai dans ${delay}s: $*"
+    warn "tentative ${n}/${max} échouée, nouvel essai dans $((delay * n))s: $*"
+    sleep "$((delay * n))"
     n=$((n+1))
-    sleep "$delay"
   done
 }
 

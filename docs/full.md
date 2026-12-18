@@ -1962,7 +1962,7 @@ Result:
 
 ### VI.4.a Base system & PGRS Toolbox Philosophy
 
-- Runtime OS (`Dockerfile`): **Ubuntu 22.04** with CPU OpenCL fallback (`ocl-icd-libopencl1` + `pocl-opencl-icd`); builder stage uses `golang:1.26-bookworm`.
+- Runtime OS (`Dockerfile`): **Ubuntu 22.04** with CPU OpenCL fallback (`ocl-icd-libopencl1` + `pocl-opencl-icd`); builder stage uses `golang:1.27-bookworm`.
 - **Lean, scriptable, low-noise, evidence-first (`TSP_JCS_92226`, Section 5.2)**:
   - `nmap` is installed and **build-gated fail-loud** (`exit 1` if absent), invoked for targeted top-ports SYN discovery (`nmap -sS -T4 --top-ports 1000 -Pn`).
   - `masscan` and `hydra` are installed in the image but **disallowed by default** at the MCP executor gate — permitted only with explicit authorization and low-noise bounds ($\le 1$ run, $\le 60\text{ s}$, $\le 200$ requests).

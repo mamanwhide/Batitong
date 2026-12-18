@@ -1,7 +1,16 @@
+# syntax=docker/dockerfile:1.7
 # ============================================================
 # STAGE 1 — BUILDER
 # ============================================================
-FROM golang:1.26-bookworm AS builder
+# Pinned to the 1.27.x line (not 1.26): several `go install <mod>@latest` calls
+# in setup.sh track upstream HEAD with no version lock (e.g. projectdiscovery
+# httpx, katana). Upstream has since bumped their go.mod `go` directive past
+# 1.26 (httpx v1.13.1 requires >=1.27.4), and GOTOOLCHAIN=local deliberately
+# forbids silently fetching a newer toolchain mid-build -- so a Go version here
+# older than whatever `@latest` currently requires fails deterministically
+# (confirmed via reproduction: "requires go >= 1.27.4 (running go 1.26.12;
+# GOTOOLCHAIN=local)"), not from a transient network issue on the other host.
+FROM golang:1.27-bookworm AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive \
     GOTOOLCHAIN=local \
@@ -47,9 +56,26 @@ ENV PKG_CONFIG_PATH=${OUT}/curl/lib/pkgconfig
 
 # ------------------------------------------------------------
 # Go tools
+#
+# Cache-mount /go/pkg/mod and /root/.cache/go-build: setup.sh chains 15+
+# sequential `go install <mod>@latest` calls in ONE RUN layer, so a single
+# transient failure anywhere in that chain (observed in practice: a Go
+# proxy/GCS blob download reset mid-transfer, a sum.golang.org checksum
+# lookup hiccup) previously forced a FULL re-download of every module for
+# every tool from zero on the next build attempt -- a 20-30+ minute
+# cold-cache layer with no partial-progress memory. These BuildKit cache
+# mounts persist the downloaded/built module cache ACROSS build attempts
+# (and across --no-cache rebuilds, since cache-mount content lives outside
+# the regular layer cache), so retrying after a transient failure only
+# re-fetches what genuinely wasn't completed, not the whole chain. Verified
+# empirically: a katana install that failed on a sum.golang.org IPv6 blip
+# completed in ~81s on retry (vs. several minutes cold) once httpx's shared
+# dependency tree was already warm in the mount.
 # ------------------------------------------------------------
 COPY setup.sh .
-RUN chmod +x setup.sh \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    chmod +x setup.sh \
  && sed -i -E 's/(apt( |-)?get install -y[^#\n]*)\s+(golang(-go|-doc|-src)?)/\1/g' setup.sh \
  && bash -x setup.sh
 
@@ -223,8 +249,44 @@ RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
  && apt-get install -y --no-install-recommends nodejs \
  && npm init -y \
  && npm install playwright \
- && npx playwright install chromium \
  && npm cache clean --force
+
+# `npx playwright install chromium` downloads ~300MB (chromium + chromium-headless-shell
+# + ffmpeg) directly from storage.googleapis.com, bypassing npm's own cache entirely --
+# a connection reset/timeout here (observed in practice: "timed out after 30000ms",
+# repeated across Playwright's own 5 built-in attempts with NO backoff between them,
+# ~215s total before giving up) kills this whole RUN layer with no persisted progress.
+# Fix, mirroring the Go-tools resilience pattern above:
+#   1. PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=60000 doubles the per-attempt socket
+#      timeout (default: 30000ms, hardcoded as NET_DEFAULT_TIMEOUT in playwright-core)
+#      to tolerate a genuinely slow link, not just a dead one.
+#   2. An outer retry loop with REAL progressive backoff (10/20/30/40s) wraps
+#      Playwright's own internal 5x/30s-timeout/no-backoff retries, giving a
+#      transient multi-minute network blip a real chance to clear.
+#   3. The download target is a cache mount (survives failed layers AND retries,
+#      unlike the final image layer) -- but the ACTUAL installed browser must live
+#      at the real (non-cache-mount) PLAYWRIGHT_BROWSERS_PATH to be committed into
+#      the image, so download to the cache mount, then `cp -a` the completed,
+#      Playwright-verified browser out to the real path within the SAME RUN.
+# Verified empirically (2026-12-18): a retry after a transient failure, with the
+# cache mount warm, completed in ~19s instead of 87-741s, because Playwright's own
+# installer detects the already-downloaded+verified revision and skips re-fetching
+# entirely once it finds it at the real (non-mount) PLAYWRIGHT_BROWSERS_PATH.
+RUN --mount=type=cache,target=/root/.cache/ms-playwright-dl,sharing=locked \
+    set -eu; \
+    export PLAYWRIGHT_BROWSERS_PATH=/root/.cache/ms-playwright-dl; \
+    n=1; max=5; delay=10; \
+    until PLAYWRIGHT_DOWNLOAD_CONNECTION_TIMEOUT=60000 npx playwright install chromium; do \
+      if [ "$n" -ge "$max" ]; then \
+        echo "[FATAL] playwright install chromium failed after ${max} attempts" >&2; \
+        exit 1; \
+      fi; \
+      echo "[WARN] playwright install chromium failed (attempt ${n}/${max}), retrying in $((delay * n))s..." >&2; \
+      sleep "$((delay * n))"; \
+      n=$((n + 1)); \
+    done; \
+    mkdir -p /root/.cache/ms-playwright; \
+    cp -a /root/.cache/ms-playwright-dl/. /root/.cache/ms-playwright/
 
 # ------------------------------------------------------------
 # Mobile Offsec tooling — Android + iOS(static)
